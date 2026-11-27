@@ -9,10 +9,10 @@
   * Каждый вызов держателя продлевает аренду; без вызовов она живёт LEASE_IDLE (10 мин) и снимается сама.
     Пока вызов держателя идёт (его PID жив), аренда не стареет.
   * finish_task() снимает аренду сразу.
-  * Держит крон/таймер, а в очереди ждут: через TIMER_GRACE (60 с) без его вызова аренда уходит очереди
+  * Держит крон/таймер, а в очереди ждут: через TIMER_GRACE (150 с) без его вызова аренда уходит очереди
     (иначе таймер с проходом каждые 5 мин держит Chrome вечно).
-  * Остальные встают в очередь: агенты ждут до BH_LEASE_WAIT сек (90), кроны и таймеры не ждут;
-    не дождались — код 75 и строка «занято: кем, зачем, до скольки, ваше место в очереди».
+  * Остальные встают в очередь: агенты ждут до BH_LEASE_WAIT сек (90), кроны и таймеры — до 10 мин, но не дольше
+    своего BU_LOCK_WAIT (27.11, фронт: таймеры на 75 писали инциденты); не дождались — код 75 и строка «занято: кем, зачем, до скольки, ваше место в очереди».
     Очередь — те, кто ждёт прямо сейчас (живой PID), по порядку прихода; ушедший теряет место.
   * Человек в терминале и живой коннектор владельца (его ChatGPT) аренду не берут и не ждут.
 Журнал: ~/.local/state/browser-harness/lease.log (взятие, продление не пишется, снятие и отказы).
@@ -35,7 +35,8 @@ HOME = Path(os.environ.get("HOME", "/home/llm"))
 STATE = HOME / ".local/state/browser-harness"
 LOG = STATE / "lease.log"
 LEASE_IDLE = int(os.environ.get("BH_LEASE_IDLE", "600"))      # 10 мин простоя — аренда снимается
-TIMER_GRACE = 60                                               # крон/таймер уступает ждущим после 60 с без вызова
+TIMER_GRACE = 150                                              # крон/таймер уступает ждущим после 150 с без вызова (паузы grocery до 120 с)
+UNIT_WAIT = 600                                                # кроны и таймеры ждут до 10 мин (или своего BU_LOCK_WAIT)
 AGENT_WAIT = 90                                                # агенты по умолчанию ждут 90 с
 EXIT_BUSY = 75                                                 # EX_TEMPFAIL, как у nightgate и flock
 POLL = 2.0
@@ -126,13 +127,20 @@ def holder(env=os.environ):
 
 
 def is_waiter_patient(env=os.environ):
-    """Агент ждёт в очереди, крон/таймер — нет (пропускает проход)."""
+    """Сколько ждать в очереди: BH_LEASE_WAIT; агент — 90 с; крон/таймер — min(600, BU_LOCK_WAIT)."""
     if "BH_LEASE_WAIT" in env:
         try:
             return float(env["BH_LEASE_WAIT"])
         except ValueError:
             pass
-    return float(AGENT_WAIT) if _in_agent(env) else 0.0
+    if _in_agent(env):
+        return float(AGENT_WAIT)
+    # 27.11 фронт: таймеры на 75 писали инциденты (li-grocery, owner-social-li) — ждут в очереди до 10 мин,
+    # но не дольше своего BU_LOCK_WAIT: скрипты задают его под внешний timeout (fb_page_graph: 120 при timeout 240).
+    try:
+        return float(min(UNIT_WAIT, float(env.get("BU_LOCK_WAIT", UNIT_WAIT))))
+    except ValueError:
+        return float(UNIT_WAIT)
 
 
 def _alive(pid):
@@ -221,7 +229,7 @@ def busy_text(st, me_id, now):
          f"Код {EXIT_BUSY}.\n")
     if waiting:
         s += f"  Ещё ждут: {', '.join(waiting)}.\n"
-    s += ("  Кроны и таймеры: этот проход пропустить. Агентам: доделать другое и повторить вызов "
+    s += ("  Кроны и таймеры: на 75 тихо пропустить проход или повторить позже, без инцидента. Агентам: доделать другое и повторить вызов "
           "(дольше ждать: BH_LEASE_WAIT=<сек>); статус: python3 /home/llm/Developer/browser-harness/lease.py status\n")
     return s
 
