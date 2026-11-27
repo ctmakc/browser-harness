@@ -1,5 +1,5 @@
 """CDP WS holder + Unix socket relay. One daemon per BU_NAME."""
-import asyncio, json, os, re, signal, socket, sys, time, urllib.request
+import asyncio, json, os, re, signal, socket, sys, time, urllib.parse, urllib.request
 from collections import deque
 from pathlib import Path
 
@@ -38,6 +38,16 @@ CALL_TIMEOUT = float(os.environ.get("BU_CALL_TIMEOUT", "60"))
 # к которым никто не подключён (сироты умерших демонов). Chrome робота NetworkHub :9241, 24.10.2026:
 # 175 пустых вкладок, 188 рендереров, ~33 ГБ RAM. 0 — выключить.
 TAB_LIMIT = int(os.environ.get("BU_TAB_LIMIT", "10"))
+# Вкладки агентов на Ads Manager (26.11.2026, владелец: «постоянно у меня на компе открываются ads-менеджеры…
+# скрытые в фоне… перехватывает мне управление»). Агенты и кроны открывали Ads Manager ради window.__accessToken и
+# бросали вкладку/окно (при обрыве по таймауту finally не срабатывал, окно act=371009407 висело с 20.11). Вкладку,
+# созданную через этот демон (своя вкладка агента или Target.createTarget любого скрипта, в любом browser context,
+# включая mstinnova), которая стоит на Ads Manager и к которой не обращались BU_ADS_IDLE с (120), демон закрывает сам.
+# Вкладки владельца (демон их не создавал) и вкладки-передачи «👉» не трогаются. 0 — выключить.
+# Ads Manager на секунды — helpers.meta_ads_tab() / meta_graph() / meta_graph_token().
+ADS_IDLE = int(os.environ.get("BU_ADS_IDLE", "120"))
+ADS_RX = re.compile(r"^https?://(adsmanager\.facebook\.com/|(business|www)\.facebook\.com/adsmanager)", re.I)
+SWEEP_EVERY = float(os.environ.get("BU_SWEEP_EVERY", "15"))
 PROFILES = [
     Path.home() / "Library/Application Support/Google/Chrome",
     Path.home() / "Library/Application Support/Microsoft Edge",
@@ -152,6 +162,8 @@ class Daemon:
         self.dialog = None
         self.stop = None  # asyncio.Event, set inside start()
         self.sess = {}    # sessionId -> [targetId, url] — для запрета менеджера паролей
+        self.touch = {}   # targetId -> время последнего обращения агента к вкладке (ADS_IDLE)
+        self.created = {} # targetId -> agent ("-" без агента): вкладки, созданные через демон (ADS_IDLE)
 
     async def attach_first_page(self):
         """Attach to a real page (or any page). Sets self.session. Returns attached target or None."""
@@ -247,6 +259,8 @@ class Daemon:
                 # Вкладку агента закрыли (владелец или сам агент через Target.closeTarget): забыть её,
                 # следующий вызов агента получит свежую. Иначе «No target with given id found» навсегда.
                 gone_t, gone_s = params.get("targetId"), params.get("sessionId")
+                if method == "Target.targetDestroyed" and gone_t:
+                    self.touch.pop(gone_t, None); self.created.pop(gone_t, None)
                 for ag, a in list(self.agents.items()):
                     if (gone_t and gone_t in (a.get("tid"), a.get("own"))) or (gone_s and gone_s == a.get("sid")):
                         self.agents.pop(ag, None); log(f"agent {ag[:12]}: tab gone ({method}), forgotten")
@@ -348,6 +362,7 @@ class Daemon:
         sid = (await asyncio.wait_for(self.cdp.send_raw("Target.attachToTarget", {"targetId": tid, "flatten": True}), timeout=20))["sessionId"]
         await self._enable(sid)
         a = self.agents[agent] = {"sid": sid, "tid": tid, "own": tid, "last": time.time()}
+        self.touch[tid] = time.time()
         log(f"agent {agent[:12]}: own tab {tid} window={AGENT_WINDOW}")
         return a
 
@@ -372,6 +387,52 @@ class Daemon:
                 try: await self.cdp.send_raw("Target.closeTarget", {"targetId": a["own"]})
                 except Exception: pass
             log(f"agent {agent[:12]}: idle, tab closed")
+
+    async def _ads_sweep(self):
+        """Закрыть вкладки агентов, простоявшие на Ads Manager дольше ADS_IDLE. См. ADS_IDLE."""
+        if ADS_IDLE <= 0 or not self.cdp: return 0
+        cand = {a["own"]: ag for ag, a in self.agents.items() if a.get("own")}
+        for t, ag in self.created.items(): cand.setdefault(t, ag)
+        if not cand: return 0
+        try:
+            targets = (await asyncio.wait_for(self.cdp.send_raw("Target.getTargets"), timeout=10))["targetInfos"]
+        except Exception as e:
+            log(f"ads_sweep: {e}"); return 0
+        now, closed = time.time(), 0
+        for t in targets:
+            tid = t.get("targetId")
+            if tid not in cand or t.get("type") != "page" or not ADS_RX.match(t.get("url", "")): continue
+            idle = now - self.touch.get(tid, 0)
+            if idle < ADS_IDLE: continue
+            if t.get("title", "").lstrip().startswith("\U0001F449"): continue  # передача владельцу
+            try:
+                await asyncio.wait_for(self.cdp.send_raw("Target.closeTarget", {"targetId": tid}), timeout=5)
+                closed += 1
+                log(f"ads_sweep: agent {str(cand[tid])[:12]}: tab {tid} on {urllib.parse.urlsplit(t['url']).netloc}"
+                    f"{urllib.parse.urlsplit(t['url']).path} idle {idle:.0f}s > {ADS_IDLE}s, closed")
+            except Exception as e:
+                log(f"ads_sweep: close {tid}: {e}")
+            self.touch.pop(tid, None); self.created.pop(tid, None)
+        return closed
+
+    async def sweeper(self):
+        """Раз в SWEEP_EVERY с: простой агентов (AGENT_IDLE) и вкладки Ads Manager (ADS_IDLE) — даже когда
+        запросов нет (раньше уборка шла только на входящем вызове, и брошенная вкладка висела до следующего)."""
+        while True:
+            await asyncio.sleep(SWEEP_EVERY)
+            try:
+                await self._gc_agents()
+                await self._ads_sweep()
+            except Exception as e:
+                log(f"sweeper: {e}")
+
+    def _touch(self, agent, a, method, params, sid):
+        """Отметить, к какой вкладке агент обратился (ADS_IDLE считает простой от последнего обращения)."""
+        now = time.time()
+        tid = (params or {}).get("targetId") if method.startswith("Target.") else None
+        if not tid and sid:
+            tid = (self.sess.get(sid) or [None])[0] or (a.get("tid") if a and sid == a.get("sid") else None)
+        if tid: self.touch[tid] = now
 
     async def handle(self, req):
         meta = req.get("meta")
@@ -416,10 +477,13 @@ class Daemon:
             a = await self._agent_tab(agent)
         default = a["sid"] if a else self.session
         sid = None if browser_level else (req.get("session_id") or default)
+        self._touch(agent, a, method, params, sid)
         try:
             res = await asyncio.wait_for(self.cdp.send_raw(method, params, session_id=sid), timeout=CALL_TIMEOUT)
             if method == "Target.attachToTarget" and isinstance(res, dict) and res.get("sessionId"):
                 self.sess.setdefault(res["sessionId"], [params.get("targetId"), ""])
+            if method == "Target.createTarget" and isinstance(res, dict) and res.get("targetId"):
+                self.created[res["targetId"]] = agent or "-"; self.touch[res["targetId"]] = time.time()
             return {"result": res}
         except asyncio.TimeoutError:
             log(f"timeout {CALL_TIMEOUT:.0f}s: {method} session={sid}")
@@ -487,9 +551,11 @@ async def main():
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGHUP):
         loop.add_signal_handler(sig, d.stop.set)
+    sweep = asyncio.create_task(d.sweeper())
     try:
         await serve(d)
     finally:
+        sweep.cancel()
         await d.close_agent_tabs()
 
 

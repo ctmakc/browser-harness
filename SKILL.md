@@ -88,6 +88,16 @@ Profiles (cookies-only login state) live in `interaction-skills/profile-sync.md`
 - **Facebook / Instagram / persona Tanya's sessions**: `tanya-harness <<'PY' ... PY` — same helpers, the script is sent over SSH to claw (10.0.0.141), where her Chrome (:9335, logged in) lives. Never open FB/IG in the owner's Chrome for research.
 - **Owner's logged-in sessions** (Cloudflare, Google Console, adm.tools, …) on the owner's explicit request only: plain `browser-harness`.
 
+### Токен Meta и Ads Manager (правило 26.11.2026)
+
+Владелец 26.11: «постоянно у меня на компе открываются ads-менеджеры… скрытые в фоне… перехватывает мне управление». Скрипты и агенты открывали Ads Manager ради `window.__accessToken` и оставляли вкладку или окно висеть.
+
+- Ads Manager открывать **только** через помощники, на секунды: `with meta_ads_tab(act=…, business_id=…, context=None) as m: m.get("act_<id>/campaigns", fields="name,status", limit=50)`. Один запрос — `meta_graph(path, act=…, **params)`. Вкладка закрывается на выходе из `with`, на ошибке и на SIGTERM; помощник ждёт, пока Chrome её уберёт. Кабинет передавай явно (`act`): без него Ads Manager сам уходит на последний открытый кабинет.
+- Graph читается только изнутри страницы (`m.get`): токен Ads Manager привязан к сессии браузера, запрос из Python с ним Graph отвергает («Invalid request», проба 26.11). Только GET: `method=`, `/batch`, полный URL и `access_token` в пути отклоняются; токен в ссылках `paging` вычищен. В кабинетах ничего не менять.
+- Сам токен — `meta_graph_token(act=…)` (вкладка закрывается до возврата). Токен на диск, в лог, в вывод и в отчёт не писать.
+- `goto`/`new_tab`/`background_tab` на adsmanager.facebook.com ради токена запрещены; держать вкладку Ads Manager между проходами таймера запрещено. Свой JS во вкладке — через `m.sid` внутри `with`.
+- Страховка в демоне: вкладку, созданную через демон (своя вкладка агента или `Target.createTarget` любого скрипта, в любом browser context, включая mstinnova), которая стоит на Ads Manager и к которой не обращались 2 минуты (`BU_ADS_IDLE`, 120 с), демон закрывает сам — так убирается и окно скрипта, убитого по таймауту. Строка `ads_sweep: … closed` в `/tmp/bu-default.log`. Вкладки владельца (демон их не создавал) и вкладки-передачи «👉» он не трогает.
+
 ### Queue
 
 `browser-harness` and `tanya-harness` hold `flock /tmp/bu-<BU_NAME>.lock` for the whole script: one script per profile at a time, others wait up to `BU_LOCK_WAIT` (900 s), then exit 75 ("did not get the browser", not "browser broken"). Keep scripts short. Your own agent tab survives between scripts, so the next script continues on the same page (`open_url`). Close the tab once, at the end of the task (`finish_task()`), and close any extra helper tab you opened yourself. Never spin a second driver on the same profile.

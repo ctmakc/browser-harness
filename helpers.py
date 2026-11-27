@@ -350,6 +350,142 @@ def live_tab(match, timeout=10.0, url=None, **create):
     return None
 
 
+# --- Meta Graph: токен и чтение (26.11.2026) ---
+# Владелец 26.11: «постоянно у меня на компе открываются ads-менеджеры… скрытые в фоне… перехватывает мне управление».
+# Скрипты и агенты открывали Ads Manager ради window.__accessToken и оставляли вкладку/окно висеть (при обрыве по
+# таймауту finally не срабатывал). Теперь Ads Manager открывается только здесь: на секунды, в своей фоновой вкладке,
+# с закрытием в finally и на SIGTERM; брошенную вкладку агента через 2 мин закроет демон (daemon.ADS_IDLE).
+# Graph читается только ИЗНУТРИ страницы: токен Ads Manager привязан к сессии браузера, запрос из Python с ним
+# Graph отвергает («Invalid request», проба 26.11 23:14). Токен на диск, в лог и в вывод не пишется. Только GET.
+ADS_MANAGER_URL = "https://adsmanager.facebook.com/adsmanager/manage/campaigns"
+GRAPH_VERSION = "v23.0"
+_TOKEN_RX = __import__("re").compile(r"EAA[A-Za-z0-9]{20,}")
+_OFFSCREEN = {"newWindow": True, "left": 4428, "top": 1365, "width": 1280, "height": 1000}
+
+
+def _scrub(s):
+    return _TOKEN_RX.sub("EAA…", __import__("re").sub(r"access_token=[^&\"\\\s]+", "access_token=X", str(s)))
+
+
+def _graph_path_ok(path, params):
+    p = str(path).lstrip("/")
+    low = p.lower()
+    if low.startswith(("http:", "https:")) or "method=" in low or "access_token" in low \
+            or low.split("?")[0].rstrip("/").split("/")[-1] in ("batch", "") \
+            or str(params.pop("method", "get")).lower() != "get":
+        raise ValueError("meta_graph: только GET по относительному пути, без method=, /batch и access_token")
+    return p
+
+
+class meta_ads_tab:
+    """Ads Manager на секунды: `with meta_ads_tab(act=..., context=...) as m:` → m.get(path, **params) читает Graph
+    изнутри страницы (GET, токен остаётся во вкладке), m.sid/m.tid — для своего JS. Вкладка закрывается на выходе
+    из with, на исключении и на SIGTERM; после закрытия ждём, пока Chrome её уберёт.
+    act / business_id — какой кабинет открыть (без act Ads Manager сам уходит на последний кабинет — лучше передать);
+    url — свой адрес Ads Manager целиком; context — browserContextId (контекст mstinnova: ~/.local/state/fb-mstinnova-ctx;
+    у отдельного контекста нет окна владельца, вкладка открывается окном за краем экрана)."""
+
+    def __init__(self, act=None, business_id=None, url=None, context=None, timeout=40.0, version=None, gap=1.6):
+        from urllib.parse import urlencode
+        q = {k: v for k, v in (("act", str(act).removeprefix("act_") if act else None), ("business_id", business_id)) if v}
+        self.url = url or (ADS_MANAGER_URL + (("?" + urlencode(q)) if q else ""))
+        self.context, self.timeout, self.version, self.gap = context, timeout, version or GRAPH_VERSION, gap
+        self.tid = self.sid = None
+        self._last = 0.0
+
+    def __enter__(self):
+        import signal, threading
+        self._old_term = None
+        if threading.current_thread() is threading.main_thread():
+            def _term(*_): raise SystemExit(143)  # kill/timeout → finally закроет вкладку
+            self._old_term = signal.signal(signal.SIGTERM, _term)
+        try:
+            params = {"url": "about:blank", "background": True}
+            if self.context:
+                params.update(browserContextId=self.context, **_OFFSCREEN)
+            self.tid = cdp("Target.createTarget", **params)["targetId"]
+            self.sid = cdp("Target.attachToTarget", targetId=self.tid, flatten=True)["sessionId"]
+            try: cdp("Runtime.runIfWaitingForDebugger", session_id=self.sid)  # новая цель может стартовать на паузе
+            except Exception: pass
+            cdp("Page.navigate", session_id=self.sid, url=self.url)
+            deadline = time.time() + self.timeout
+            while time.time() < deadline:
+                time.sleep(1.0)
+                if self._eval("!!window.__accessToken"): return self
+            where = self._eval("location.origin+location.pathname") or "?"
+            raise RuntimeError(f"meta_ads_tab: нет window.__accessToken за {self.timeout:.0f} с (страница {where}) — "
+                               "вход в Facebook слетел или Ads Manager не загрузился")
+        except BaseException:
+            self.close(); self._restore(); raise
+
+    def __exit__(self, *exc):
+        self.close(); self._restore()
+        return False
+
+    def _restore(self):
+        if self._old_term is not None:
+            import signal
+            signal.signal(signal.SIGTERM, self._old_term); self._old_term = None
+
+    def _eval(self, expr, await_promise=False):
+        try:
+            return cdp("Runtime.evaluate", session_id=self.sid, expression=expr, returnByValue=True,
+                       awaitPromise=await_promise).get("result", {}).get("value")
+        except Exception:
+            return None
+
+    def close(self):
+        if not self.tid: return
+        tid, self.tid = self.tid, None
+        try: cdp("Target.closeTarget", targetId=tid)
+        except Exception: pass
+        for _ in range(20):  # closeTarget асинхронный: дождаться, пока вкладка уйдёт из списка
+            try:
+                if not any(t["targetId"] == tid for t in cdp("Target.getTargets")["targetInfos"]): return
+            except Exception: return
+            time.sleep(0.15)
+
+    def token(self):
+        """Токен со страницы (строка). Печатать и сохранять нельзя."""
+        return self._eval("window.__accessToken||null")
+
+    def get(self, path, **params):
+        """GET к Graph изнутри вкладки: m.get("act_123/campaigns", fields="name,status", limit=50) → dict.
+        Ошибка Graph приходит как {"error": {...}}; токен в ссылках paging вычищен."""
+        p = _graph_path_ok(path, params)
+        w = self._last + self.gap - time.time()
+        if w > 0: time.sleep(w)
+        self._last = time.time()
+        from urllib.parse import urlencode
+        q = urlencode({k: (json.dumps(v) if isinstance(v, (dict, list)) else v) for k, v in params.items()})
+        rel = f"{self.version}/{p}" + (("&" if "?" in p else "?") + q if q else "")
+        expr = ("(async()=>{const u='https://graph.facebook.com/'+%s;const r=await fetch(u+(u.includes('?')?'&':'?')+"
+                "'access_token='+encodeURIComponent(window.__accessToken),{method:'GET',credentials:'include'});"
+                "return await r.text()})()") % json.dumps(rel)
+        raw = self._eval(expr, await_promise=True)
+        if raw is None:
+            raise RuntimeError(f"meta_ads_tab.get {p.split('?')[0]}: страница не ответила")
+        return json.loads(__import__("re").sub(r'access_token=[^&"\\]+', "access_token=X", raw))
+
+
+def meta_graph_token(act=None, business_id=None, context=None, timeout=40.0):
+    """Токен Meta (window.__accessToken страницы Ads Manager). Вкладка открывается на секунды и закрывается до
+    возврата. Внимание: из Python с этим токеном Graph не читается (он привязан к сессии браузера) — для чтения
+    бери meta_graph() или `with meta_ads_tab(...) as m: m.get(...)`. Значение не печатать и не сохранять."""
+    with meta_ads_tab(act=act, business_id=business_id, context=context, timeout=timeout) as m:
+        tok = m.token()
+    if not tok:
+        raise RuntimeError("meta_graph_token: токен пропал со страницы")
+    return tok
+
+
+def meta_graph(path, act=None, business_id=None, context=None, **params):
+    """Один GET к Graph: открыть Ads Manager на секунды, прочитать, закрыть. Несколько запросов — одним
+    `with meta_ads_tab(...) as m:` (одна вкладка на все)."""
+    with meta_ads_tab(act=act, business_id=business_id, context=context) as m:
+        return m.get(path, **params)
+
+
 _KC = {"Enter": 13, "Tab": 9, "Escape": 27, "Backspace": 8, " ": 32, "ArrowLeft": 37, "ArrowUp": 38, "ArrowRight": 39, "ArrowDown": 40}
 
 
