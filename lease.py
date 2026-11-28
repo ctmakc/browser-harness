@@ -143,14 +143,94 @@ def is_waiter_patient(env=os.environ):
         return float(UNIT_WAIT)
 
 
-def _alive(pid):
+def _boot_time():
+    try:
+        for line in open("/proc/stat"):
+            if line.startswith("btime "):
+                return float(line.split()[1])
+    except (OSError, ValueError):
+        pass
+    return 0.0
+
+
+def _boot_id():
+    try:
+        return open("/proc/sys/kernel/random/boot_id").read().strip()
+    except OSError:
+        return ""
+
+
+def _proc(pid):
+    """(время старта в тиках с загрузки, cmdline) процесса или None — процесса нет."""
+    try:
+        stat = open(f"/proc/{int(pid)}/stat").read()
+        start = int(stat.rsplit(")", 1)[1].split()[19])
+        cmd = open(f"/proc/{int(pid)}/cmdline", "rb").read().replace(b"\0", b" ").decode(errors="replace").strip()
+        return start, cmd[:300]
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _stamp(pid):
+    """Отпечаток процесса для записи в очередь/аренду: номер загрузки, время старта, cmdline."""
+    pr = _proc(pid) if pid else None
+    return {"boot": _boot_id(), "pstart": pr[0] if pr else None, "pcmd": pr[1] if pr else ""}
+
+
+def _alive(pid, mark=None):
+    """Жив ли процесс записи. mark — отпечаток _stamp(): другой номер загрузки, другое время старта или
+    другой cmdline значат, что номер достался чужому процессу (28.11 bh-lease-stale-waiter: после
+    перезагрузки 27.11 23:41 pid 25079 ожидающего mmix-ad-comments занял поток node, os.kill его
+    находил, мёртвая запись держала очередь Chrome владельца, все задачи получали 75)."""
     try:
         os.kill(int(pid), 0)
-        return True
     except ProcessLookupError:
         return False
     except (PermissionError, ValueError, TypeError):
         return True
+    # поток (Tgid != pid) живым процессом не считаем: os.kill по номеру потока тоже проходит
+    try:
+        for line in open(f"/proc/{int(pid)}/status"):
+            if line.startswith("Tgid:"):
+                if int(line.split()[1]) != int(pid):
+                    return False
+                break
+    except (OSError, ValueError):
+        pass
+    if mark:
+        if mark.get("boot") and mark["boot"] != _boot_id():
+            return False
+        pr = _proc(pid)
+        if pr and mark.get("pstart") is not None and pr[0] != mark["pstart"]:
+            return False
+        # cmdline — запасная сверка, когда времени старта нет: pid + время старта однозначны в пределах
+        # загрузки, а cmdline того же процесса меняется после exec
+        if pr and mark.get("pstart") is None and mark.get("pcmd") and pr[1] != mark["pcmd"]:
+            return False
+    return True
+
+
+def _fresh(entry):
+    """Запись заведена в эту загрузку машины (иначе её процесс точно умер): по номеру загрузки, у старых
+    записей без него — по времени заведения против времени загрузки."""
+    if entry.get("boot"):
+        return entry["boot"] == _boot_id()
+    return float(entry.get("since") or 0) >= _boot_time()
+
+
+def _waiter_alive(w):
+    return bool(w.get("pid")) and _fresh(w) and _alive(w["pid"], w)
+
+
+def _active_alive(lease, p):
+    return _alive(p, (lease.get("active_marks") or {}).get(str(p)))
+
+
+def _mark_active(lease, pid):
+    marks = lease.setdefault("active_marks", {})
+    marks[str(pid)] = _stamp(pid)
+    for k in [k for k in marks if int(k) not in lease.get("active", [])]:
+        marks.pop(k, None)
 
 
 def _log(event, st, extra=""):
@@ -194,9 +274,12 @@ def _expire(st, now):
     """Снять просроченную аренду и выкинуть ушедших из очереди. True — что-то поменялось."""
     changed = False
     lease = st.get("lease")
+    if lease and not _fresh(lease):                # аренда из прошлой загрузки: её процессов нет
+        _log("RELEASE", lease, f"запись до загрузки машины, держал с {_hm(lease.get('since', now))}")
+        st["lease"], lease, changed = None, None, True
     if lease:
-        lease["active"] = [p for p in lease.get("active", []) if _alive(p)]
-        waiting = any(w.get("pid") and _alive(w["pid"]) and w["id"] != lease["id"] for w in st["queue"])
+        lease["active"] = [p for p in lease.get("active", []) if _active_alive(lease, p)]
+        waiting = any(_waiter_alive(w) and w["id"] != lease["id"] for w in st["queue"])
         kind = lease.get("kind") or ("agent" if lease["id"][:2] in ("s:", "t:", "h:") else "timer")
         if not lease["active"] and kind == "timer" and waiting \
                 and now - lease.get("last", 0) >= TIMER_GRACE:
@@ -211,8 +294,11 @@ def _expire(st, now):
                                    f", держал с {_hm(lease.get('since', now))}")
             st["lease"] = None
             changed = True
-    q = [w for w in st["queue"] if w.get("pid") and _alive(w["pid"])]
+    q = [w for w in st["queue"] if _waiter_alive(w)]
     if len(q) != len(st["queue"]):
+        for w in st["queue"]:
+            if w not in q:
+                _log("DROP", w, f"ожидающий ушёл или номер {w.get('pid')} занят чужим процессом")
         st["queue"], changed = q, True
     return changed
 
@@ -253,7 +339,9 @@ def acquire(pid=None, env=os.environ, wait=None):
             lease = st.get("lease")
             if lease and lease["id"] == me_id:          # наша — продлеваем
                 lease["last"] = now
-                lease["active"] = sorted(set(lease.get("active", []) + ([pid] if pid else [])))
+                if pid and pid not in lease.get("active", []):
+                    lease["active"] = sorted(set(lease.get("active", []) + [pid]))
+                    _mark_active(lease, pid)
                 lease["calls"] = lease.get("calls", 0) + 1
                 if why and why != lease.get("why"):
                     lease["why"] = why
@@ -265,12 +353,14 @@ def acquire(pid=None, env=os.environ, wait=None):
             for w in st["queue"]:
                 if w["id"] == me_id:
                     break
-                if w.get("pid") and _alive(w["pid"]):
+                if _waiter_alive(w):
                     ahead.append(w)
             if not lease and not ahead:                  # свободно и мы первые — берём
                 st["lease"] = {"id": me_id, "name": me_name, "why": why, "since": now, "last": now,
                                "active": [pid] if pid else [], "calls": 1, "unit": _unit() or "-",
-                               "kind": "agent" if _in_agent(env) else "timer"}
+                               "kind": "agent" if _in_agent(env) else "timer", "boot": _boot_id()}
+                if pid:
+                    _mark_active(st["lease"], pid)
                 st["queue"] = [w for w in st["queue"] if w["id"] != me_id]
                 L.save()
                 _log("TAKE", st["lease"], f"ждал в очереди {now - first_try:.0f} с" if logged else "")
@@ -282,9 +372,12 @@ def acquire(pid=None, env=os.environ, wait=None):
                     st["queue"].pop(mine_pos)
             elif mine_pos is None:                       # ждём — встаём в конец, стоим, пока жив наш PID
                 st["queue"].append({"id": me_id, "name": me_name, "why": why, "pid": pid or os.getpid(),
-                                    "since": now, "seen": now})
+                                    "since": now, "seen": now, **_stamp(pid or os.getpid())})
             else:
-                st["queue"][mine_pos].update(seen=now, pid=pid or os.getpid())
+                w = st["queue"][mine_pos]
+                if w.get("pid") != (pid or os.getpid()) or not w.get("boot"):
+                    w.update(_stamp(pid or os.getpid()))
+                w.update(seen=now, pid=pid or os.getpid())
             L.save()
             who = (lease or (ahead[0] if ahead else {})).get("name", "-")
             if not logged:
@@ -312,7 +405,9 @@ def done(pid=None, env=os.environ):
     with _Locked(env) as L:
         lease = L.st.get("lease")
         if lease and lease["id"] == me_id:
-            lease["active"] = [p for p in lease.get("active", []) if p != pid and _alive(p)]
+            lease["active"] = [p for p in lease.get("active", []) if p != pid and _active_alive(lease, p)]
+            for k in [k for k in (lease.get("active_marks") or {}) if int(k) not in lease["active"]]:
+                lease["active_marks"].pop(k, None)
             lease["last"] = time.time()
             L.save()
     return 0
