@@ -37,6 +37,14 @@ def _log_tail(name):
         return None
 
 
+def _log_fresh(name, since):
+    """Журнал писал уже новый демон (старый хвост от умершего не в счёт)."""
+    try:
+        return os.stat(f"/tmp/bu-{name or NAME}.log").st_mtime >= since - 0.5
+    except FileNotFoundError:
+        return False
+
+
 def daemon_alive(name=None):
     try:
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -159,6 +167,7 @@ def ensure_daemon(wait=60.0, name=None, env=None):
     e = {**os.environ, **({"BU_NAME": name} if name else {}), **(env or {})}
     if "XDG_RUNTIME_DIR" not in e:
         e["XDG_RUNTIME_DIR"] = f"/run/user/{os.getuid()}"
+    started = time.time()
     p = subprocess.Popen(
         _spawn_argv(name),
         cwd=os.path.dirname(os.path.abspath(__file__)),
@@ -175,7 +184,7 @@ def ensure_daemon(wait=60.0, name=None, env=None):
             break
         # Chrome владельца показал окно «Разрешить» (рукопожатие висит >6 с, демон позвал chrome-allow):
         # дальше не ждём — демон остаётся ждать клика один, вызывающий выходит с AllowPending (код 75).
-        if _owner_chrome(name) and (_log_tail(name) or "").startswith("handshake still pending"):
+        if _owner_chrome(name) and _log_fresh(name, started) and (_log_tail(name) or "").startswith("handshake still pending"):
             raise AllowPending(_pending_msg(name, _pending_pid(name) or p.pid))
         time.sleep(0.2)
     msg = _log_tail(name)
