@@ -7,6 +7,11 @@ export HOME="${BROWSER_HARNESS_HOME:-/home/llm}"
 BH_DIR="${BH_DIR:-/home/llm/Developer/browser-harness}"
 BH_VENV=/home/llm/Developer/browser-harness/.venv
 
+# Срок аренды проверяет каждый вызов, до всех ворот (29.11, bh-lease-idle-hold-1129): ворота ниже отбивают
+# вызовы кодом 75 раньше lease.py acquire, и без этой строки просроченную аренду снимал только следующий,
+# кто дошёл до acquire (ночью 29.11 — через 2 ч 15 мин). Сбой проверки вызов не останавливает.
+/usr/bin/python3 -I "$BH_DIR/lease.py" sweep >/dev/null 2>&1 || true
+
 # Заслонка 22.09.2026: Chrome владельца (:9222) — его рабочий браузер, агенты постоянно
 # перехватывали его под анкеты и формы. Из агентской сессии (Claude/Codex/Gemini) пускаем
 # только с явной причиной BH_OWNER_WHY="…" — когда нужен именно логин владельца.

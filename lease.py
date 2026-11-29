@@ -20,7 +20,8 @@
 Держатель задачи: BH_LEASE_HOLDER → TERM_HUB_NAME → сессия агента (CLAUDE_CODE_SESSION_ID / CODEX_THREAD_ID)
 → BU_AGENT → юнит systemd → ppid. Субагенты одной сессии — одна задача.
 
-CLI: python3 lease.py status | acquire --pid N | done --pid N | release [--force] [--why …]
+CLI: python3 lease.py status | acquire --pid N | done --pid N | release [--force] [--why …] | sweep
+  sweep — снять просроченное без взятия аренды; обёртка зовёт его первым у каждого вызова, до ворот с кодом 75.
 """
 import datetime as _dt
 import fcntl
@@ -290,8 +291,10 @@ def _expire(st, now):
             st["lease"] = None
             changed = True
         elif not lease["active"] and now - lease.get("last", 0) >= LEASE_IDLE:
+            due = lease.get("last", now) + LEASE_IDLE
+            late = f", срок вышел в {_hm(due)}, снята при проверке в {_hm(now)}" if now - due >= 60 else ""
             _log("RELEASE", lease, f"простой {LEASE_IDLE // 60} мин, последний вызов {_hm(lease.get('last', now))}"
-                                   f", держал с {_hm(lease.get('since', now))}")
+                                   f", держал с {_hm(lease.get('since', now))}{late}")
             st["lease"] = None
             changed = True
     q = [w for w in st["queue"] if _waiter_alive(w)]
@@ -301,6 +304,22 @@ def _expire(st, now):
                 _log("DROP", w, f"ожидающий ушёл или номер {w.get('pid')} занят чужим процессом")
         st["queue"], changed = q, True
     return changed
+
+
+def sweep(env=os.environ):
+    """Снять просроченную аренду и ушедших из очереди без взятия аренды (29.11, инцидент bh-lease-idle-hold-1129).
+
+    Срок простоя проверяли только acquire() и status(): аренду снимал следующий, кто её просит. Ворота перед
+    арендой (ночной предохранитель днём, ожидание «Разрешить» ночью) отбивают вызовы кодом 75 раньше acquire(),
+    и 29.11 аренда mmix-ad-comments (последний вызов 00:45) провисела в lease-default.json до 03:00, пока её
+    не спросили. Обёртка зовёт sweep первой строкой у каждого вызова, до всех ворот. True — что-то сняли."""
+    if not applies(env):
+        return False
+    with _Locked(env) as L:
+        if _expire(L.st, time.time()):
+            L.save()
+            return True
+    return False
 
 
 def busy_text(st, me_id, now):
@@ -461,7 +480,7 @@ def status(env=os.environ):
 def main(argv):
     import argparse
     ap = argparse.ArgumentParser(prog="lease.py")
-    ap.add_argument("cmd", choices=["status", "acquire", "done", "release"])
+    ap.add_argument("cmd", choices=["status", "acquire", "done", "release", "sweep"])
     ap.add_argument("--pid", type=int)
     ap.add_argument("--wait", type=float)
     ap.add_argument("--force", action="store_true")
@@ -474,6 +493,9 @@ def main(argv):
         return acquire(a.pid, wait=a.wait)
     if a.cmd == "done":
         return done(a.pid)
+    if a.cmd == "sweep":
+        sweep()
+        return 0
     ok = release(force=a.force, why=a.why)
     print("снята" if ok else "аренды у этой задачи нет")
     return 0
