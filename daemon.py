@@ -78,7 +78,8 @@ API_KEY = os.environ.get("BROWSER_USE_API_KEY")
 # (content/browser/devtools/protocol/devtools_download_manager_delegate.h; проверено 02.10.2026).
 # На личном Chrome владельца (локальный профиль, BU_NAME=default) вызов запрещён.
 DL_METHODS = ("Browser.setDownloadBehavior", "Page.setDownloadBehavior")
-OWNER_CHROME = NAME == "default" and not os.environ.get("BU_CDP_WS") and not REMOTE_ID
+OWNER_CHROME = (NAME == "default" and not os.environ.get("BU_CDP_WS") and not REMOTE_ID) \
+    or os.environ.get("BU_OWNER_LIKE") == "1"   # проверка поведения Chrome владельца на своём профиле (tests/allow_once_e2e.sh)
 DL_BLOCKED = ("setDownloadBehavior запрещён на Chrome владельца: ломает «Открыть»/«Показать в папке» до перезапуска Chrome. "
               "Качай helpers.fetch_file(url) или download(trigger) — они берут байты через fetch страницы.")
 
@@ -216,11 +217,20 @@ class Daemon:
             #    (chrome-allow notify, сам не чаще раза в 10 мин; нажатие жмёт окно через бот ОСМОЗГ).
             async def _nag():
                 await asyncio.sleep(6)
+                first = True
                 while True:
                     log("handshake still pending -> chrome-allow notify")
+                    if first:
+                        # 29.11: одна запись в инциденты на ночь (штамп в admin.note_allow_pending), а не от каждого таймера.
+                        first = False
+                        try:
+                            from admin import note_allow_pending
+                            await asyncio.to_thread(note_allow_pending, NAME, os.getpid())
+                        except Exception as e:
+                            log(f"note_allow_pending: {e}")
                     try:
                         await asyncio.create_subprocess_exec(
-                            os.path.expanduser("~/.local/bin/chrome-allow"), "notify",
+                            os.environ.get("BU_CHROME_ALLOW") or os.path.expanduser("~/.local/bin/chrome-allow"), "notify",
                             env={**os.environ, "DISPLAY": os.environ.get("DISPLAY", ":0")},
                             stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
                     except Exception as e:
@@ -564,13 +574,29 @@ def already_running():
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.settimeout(1)
         s.connect(SOCK); s.close(); return True
     except (FileNotFoundError, ConnectionRefusedError, socket.timeout):
+        pass
+    # 29.11: другой демон этого профиля жив и ждёт рукопожатия (сокета ещё нет) — второе подключение
+    # к Chrome владельца открыло бы второе окно «Разрешить». Выходим, первый остаётся ждать.
+    try:
+        from admin import _pending_pid
+        pid = _pending_pid(NAME)
+        return bool(pid) and pid != os.getpid()
+    except Exception:
         return False
+
+
+def _early_term(signum, frame):
+    # SIGTERM/SIGHUP пока ждём рукопожатия (обработчики цикла ставятся после start): выйти через finally,
+    # чтобы pid-файл не оставался от мёртвого процесса.
+    raise KeyboardInterrupt
 
 
 if __name__ == "__main__":
     if already_running():
         print(f"daemon already running on {SOCK}", file=sys.stderr)
         sys.exit(0)
+    for _sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(_sig, _early_term)
     open(LOG, "w").close()
     open(PID, "w").write(str(os.getpid()))
     try:

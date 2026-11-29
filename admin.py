@@ -48,24 +48,119 @@ def daemon_alive(name=None):
         return False
 
 
+class AllowPending(RuntimeError):
+    """Chrome владельца ждёт клика «Разрешить» в окне «Разрешить удалённую отладку?»: демон уже держит
+    одно рукопожатие, новых подключений не делаем. run.py и обёртка отвечают кодом 75 (потребители
+    тихо пропускают проход), в инциденты уходит одна запись на ночь (note_allow_pending)."""
+
+
+def _owner_chrome(name=None):
+    ws = os.environ.get("BU_CDP_WS", "")
+    return ((name or NAME) == "default" and (not ws or ":9222" in ws)) or os.environ.get("BU_OWNER_LIKE") == "1"
+
+
+def _pending_pid(name=None):
+    """PID живого демона, который ещё не открыл сокет (ждёт рукопожатия), иначе None."""
+    try:
+        pid = int(Path(_paths(name)[1]).read_text().strip())
+        if pid and "daemon.py" in Path(f"/proc/{pid}/cmdline").read_text(errors="replace"):
+            env = dict(kv.split("=", 1) for kv in Path(f"/proc/{pid}/environ").read_text(errors="replace").split("\0") if "=" in kv)
+            if env.get("BU_NAME", "default") == (name or NAME):   # PID мог достаться демону другого профиля
+                return pid
+    except (FileNotFoundError, ValueError, ProcessLookupError, PermissionError):
+        pass
+    return None
+
+
+def allow_pending(name=None):
+    """Сокета нет, а демон жив → он ждёт «Разрешить». Возвращает PID или None."""
+    if daemon_alive(name):
+        return None
+    return _pending_pid(name)
+
+
+def _night_key(now=None):
+    """Ночь считаем по местному времени со сдвигом 12 ч: 23:41 28.11 и 03:00 29.11 — одна ночь «2026-11-28»."""
+    import datetime as _dt
+    return ((now or _dt.datetime.now()) - _dt.timedelta(hours=12)).strftime("%Y-%m-%d")
+
+
+def note_allow_pending(name=None, pid=None, why=""):
+    """Одна запись в osmozg-incident на ночь про ожидание «Разрешить» (штамп под flock).
+    Возвращает True, если запись ушла в этот раз."""
+    import fcntl, subprocess, shutil
+    n = name or NAME
+    state = Path(os.path.expanduser("~/.local/state/browser-harness"))
+    state.mkdir(parents=True, exist_ok=True)
+    key = _night_key()
+    stamp = state / f"allow-pending-{n}.stamp"
+    with open(state / f"allow-pending-{n}.lock", "w") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        try:
+            if stamp.read_text().split("\t")[0].strip() == key:
+                return False
+        except FileNotFoundError:
+            pass
+        since = ""
+        try:
+            since = time.strftime("%d.%m %H:%M", time.localtime(os.stat(_paths(name)[1]).st_mtime))
+        except OSError:
+            pass
+        text = (f"Chrome владельца ({n}{' :9222' if n == 'default' else ''}) ждёт «Разрешить удалённую отладку?»"
+                f"{' с ' + since if since else ''} (демон pid {pid or '?'}). Повторных подключений нет, "
+                f"таймеры и агенты пропускают проходы кодом 75 до клика; кнопка — chrome-allow (TG), "
+                f"при заблокированном экране нажать некому. Одна запись на ночь {key}.{(' ' + why) if why else ''}")
+        stamp.write_text(f"{key}\t{time.strftime('%F %T')}\t{pid or ''}\n")
+        exe = os.environ.get("BH_INCIDENT") or shutil.which("osmozg-incident") or os.path.expanduser("~/.local/bin/osmozg-incident")
+        try:
+            subprocess.run([exe, "-k", f"owner-chrome-allow-pending-{key}", "-s", "browser-harness", text],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
+        except Exception:
+            pass
+        return True
+
+
+def _pending_msg(name, pid):
+    return (f"Chrome ждёт нажатия «Разрешить» в окне «Разрешить удалённую отладку?» "
+            f"(демон {name or NAME} pid {pid} ждёт подключения; новых попыток не делаем). "
+            f"Кроны и таймеры: код 75, проход пропустить тихо.")
+
+
+def _spawn_argv(name):
+    """Демон запускаем в своей области systemd (scope), вне группы процессов вызвавшего.
+    28.11: таймер (Type=oneshot) поднимал демон, через 60 с ensure_daemon сдавался, таймер выходил,
+    и systemd убивал всю группу процессов юнита вместе с демоном (start_new_session от этого не спасает).
+    Каждый следующий проход поднимал новый демон → новое рукопожатие → новое окно «Разрешить», а
+    живое соединение, поднятое из таймера, рвалось с концом таймера. BU_NO_SCOPE=1 — старый путь."""
+    base = ["uv", "run", "daemon.py"]
+    if os.environ.get("BU_NO_SCOPE") == "1":
+        return base
+    import shutil
+    rt = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    if not shutil.which("systemd-run") or not os.path.exists(f"{rt}/systemd/private"):
+        return base
+    n = name or NAME
+    return ["systemd-run", "--user", "--scope", "--quiet", "--collect",
+            f"--unit=bu-daemon-{n}-{os.getpid()}-{int(time.time())}",
+            f"--description=browser-harness daemon {n}", *base]
+
+
 def ensure_daemon(wait=60.0, name=None, env=None):
     """Idempotent. `env` is merged into the child process env."""
     if daemon_alive(name):
         return
     # Демон уже запущен и ждёт клика «Разрешить» в Chrome владельца — второй не плодить:
     # каждое новое подключение открывает в Chrome ещё одно окно «Разрешить удалённую отладку?».
-    try:
-        pid = int(Path(_paths(name)[1]).read_text().strip())
-        if pid and "daemon.py" in Path(f"/proc/{pid}/cmdline").read_text(errors="replace"):
-            raise RuntimeError(f"Chrome ждёт нажатия «Разрешить» в окне «Разрешить удалённую отладку?» "
-                               f"(демон {name or NAME} pid {pid} ждёт подключения; новых попыток не делаем)")
-    except (FileNotFoundError, ValueError, ProcessLookupError):
-        pass
+    pid = _pending_pid(name)
+    if pid:
+        raise AllowPending(_pending_msg(name, pid))
     import subprocess
 
     e = {**os.environ, **({"BU_NAME": name} if name else {}), **(env or {})}
+    if "XDG_RUNTIME_DIR" not in e:
+        e["XDG_RUNTIME_DIR"] = f"/run/user/{os.getuid()}"
     p = subprocess.Popen(
-        ["uv", "run", "daemon.py"],
+        _spawn_argv(name),
         cwd=os.path.dirname(os.path.abspath(__file__)),
         env=e,
         stdout=subprocess.DEVNULL,
@@ -78,8 +173,14 @@ def ensure_daemon(wait=60.0, name=None, env=None):
             return
         if p.poll() is not None:
             break
+        # Chrome владельца показал окно «Разрешить» (рукопожатие висит >6 с, демон позвал chrome-allow):
+        # дальше не ждём — демон остаётся ждать клика один, вызывающий выходит с AllowPending (код 75).
+        if _owner_chrome(name) and (_log_tail(name) or "").startswith("handshake still pending"):
+            raise AllowPending(_pending_msg(name, _pending_pid(name) or p.pid))
         time.sleep(0.2)
     msg = _log_tail(name)
+    if _owner_chrome(name) and (pid := _pending_pid(name)):
+        raise AllowPending(_pending_msg(name, pid))
     raise RuntimeError(msg or f"daemon {name or NAME} didn't come up -- check /tmp/bu-{name or NAME}.log")
 
 
@@ -305,3 +406,14 @@ def sync_local_profile(profile_name, browser=None, cloud_profile_id=None,
     if not m:
         raise RuntimeError(f"profile-use did not report a profile UUID (exit {r.returncode})")
     return m.group(1)
+
+
+if __name__ == "__main__":
+    # Ворота обёртки до аренды: `python3 -I admin.py allow-gate` → 75, если Chrome владельца ждёт «Разрешить».
+    import sys
+    if sys.argv[1:2] == ["allow-gate"]:
+        if _owner_chrome() and (pid := allow_pending()):
+            print("browser-harness: " + _pending_msg(None, pid), file=sys.stderr)
+            note_allow_pending(None, pid)
+            sys.exit(75)
+        sys.exit(0)

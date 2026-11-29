@@ -1,7 +1,9 @@
 import sys
 
 from admin import (
+    AllowPending,
     ensure_daemon,
+    note_allow_pending,
     list_cloud_profiles,
     list_local_profiles,
     restart_daemon,
@@ -39,7 +41,16 @@ def main():
     sys.path.insert(0, __import__('os').path.dirname(__import__('os').path.abspath(__file__)))
     import nightgate
     nightgate.check()  # 18.11: Chrome владельца днём закрыт для кронов (07:00–23:00), код 75
-    ensure_daemon()
+    try:
+        ensure_daemon()
+    except AllowPending as e:
+        # 29.11: Chrome владельца ждёт «Разрешить» — код 75 (кроны и таймеры пропускают проход тихо),
+        # одна запись в инциденты на ночь вместо сбоя rc=1 и инцидента от каждого таймера.
+        print(f"browser-harness: {e}", file=sys.stderr)
+        import re
+        m = re.search(r"pid (\d+)", str(e))
+        note_allow_pending(None, int(m.group(1)) if m else None)
+        sys.exit(75)
     exec(sys.stdin.read())
 
 
