@@ -56,6 +56,17 @@ timer_run "проход 4"; timer_run "проход 5"; timer_run "проход 
 echo "   подключений к Chrome всего: $(wc -l < $T/connects.log) (было 1 → новых окон нет, если 1)"
 echo "   демон после проходов жив: $(ps -o pid=,etime= -p "$(cat /tmp/bu-$NAME.pid)" 2>/dev/null) группа: $(cut -d/ -f6- /proc/$(cat /tmp/bu-$NAME.pid)/cgroup 2>/dev/null)"
 echo "   allow-gate при живом подключении: $(env BU_NAME=$NAME BU_OWNER_LIKE=1 BU_CDP_WS="$WS" /usr/bin/python3 -I "$WT/admin.py" allow-gate; echo rc=$?)"
+echo "== 3. Класс: обычный профиль без окна «Разрешить» (как threads-mmixbiz у threads-leads), два прохода таймера"
+C0=$(wc -l < $T/connects.log)
+ENVS2=(--setenv=BU_NAME=${NAME}2 --setenv=BU_CDP_WS="$WS" --setenv=PATH="$T/bin:/usr/bin:/bin" --setenv=HOME="$HOME"
+       --setenv=XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}")
+for i in 7 8; do
+  systemd-run --user --wait --quiet --collect -p Type=oneshot -p WorkingDirectory="$WT" "${ENVS2[@]}" \
+    /bin/sh -c "echo 'print(\"PAGE\", page_info().get(\"url\"))' | $PY -c \"import sys; sys.path.insert(0, '$WT'); import run; run.main()\" >> $T/out.log 2>&1; echo \$? >> $T/rc.log"
+  echo "проход $i rc=$(tail -1 $T/rc.log) daemon_pid=$(cat /tmp/bu-${NAME}2.pid 2>/dev/null || echo -)"
+done
+echo "   новых подключений за 2 прохода: $(( $(wc -l < $T/connects.log) - C0 )) (1 = демон пережил таймер)"
+[[ -f /tmp/bu-${NAME}2.pid ]] && kill "$(cat /tmp/bu-${NAME}2.pid)" 2>/dev/null; sleep 0.5; rm -f /tmp/bu-${NAME}2.{sock,pid}
 echo "== журнал демона /tmp/bu-$NAME.log"; sed 's/^/   /' /tmp/bu-$NAME.log
 echo "== incidents.log"; sed 's/^/   /' $T/incidents.log
 echo "== connects.log"; sed 's/^/   /' $T/connects.log
