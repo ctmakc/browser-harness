@@ -40,7 +40,10 @@ HOME = Path(os.environ.get("HOME", "/home/llm"))
 STATE = HOME / ".local/state/browser-harness"
 LOG = STATE / "lease.log"
 LEASE_IDLE = int(os.environ.get("BH_LEASE_IDLE", "600"))      # 10 мин простоя — аренда снимается
-HANDOFF_IDLE = int(os.environ.get("BH_LEASE_HANDOFF_IDLE", "180"))  # 3 мин без вызова при ждущих — аренда уходит очереди
+try:                                                           # 3 мин без вызова при ждущих — аренда уходит очереди
+    HANDOFF_IDLE = max(1, int(float(os.environ.get("BH_LEASE_HANDOFF_IDLE", "180"))))
+except ValueError:
+    HANDOFF_IDLE = 180
 TIMER_GRACE = 150                                              # крон/таймер уступает ждущим после 150 с без вызова (паузы grocery до 120 с)
 UNIT_WAIT = 600                                                # кроны и таймеры ждут до 10 мин (или своего BU_LOCK_WAIT)
 AGENT_WAIT = 90                                                # агенты по умолчанию ждут 90 с
