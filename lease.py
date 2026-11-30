@@ -9,6 +9,10 @@
   * Каждый вызов держателя продлевает аренду; без вызовов она живёт LEASE_IDLE (10 мин) и снимается сама.
     Пока вызов держателя идёт (его PID жив), аренда не стареет.
   * finish_task() снимает аренду сразу.
+  * Держатель молчит HANDOFF_IDLE (3 мин, BH_LEASE_HANDOFF_IDLE) без вызовов браузера, а в очереди ждут —
+    аренда уходит первому в очереди сама (29.11, владелец: «нахуя ждать 20 мин??!!»). Вкладку держателя
+    не трогаем: снимается только запись аренды, Chrome и его вкладки остаются как были. Следующий вызов
+    бывшего держателя встаёт в очередь и узнаёт из кода 75, что аренда ушла за простой.
   * Держит крон/таймер, а в очереди ждут: через TIMER_GRACE (150 с) без его вызова аренда уходит очереди
     (иначе таймер с проходом каждые 5 мин держит Chrome вечно).
   * Остальные встают в очередь: агенты ждут до BH_LEASE_WAIT сек (90), кроны и таймеры — до 10 мин, но не дольше
@@ -20,7 +24,7 @@
 Держатель задачи: BH_LEASE_HOLDER → TERM_HUB_NAME → сессия агента (CLAUDE_CODE_SESSION_ID / CODEX_THREAD_ID)
 → BU_AGENT → юнит systemd → ppid. Субагенты одной сессии — одна задача.
 
-CLI: python3 lease.py status | acquire --pid N | done --pid N | release [--force] [--why …] | sweep
+CLI: python3 lease.py status [--json] | acquire --pid N | done --pid N | release [--force] [--why …] | sweep
   sweep — снять просроченное без взятия аренды; обёртка зовёт его первым у каждого вызова, до ворот с кодом 75.
 """
 import datetime as _dt
@@ -36,6 +40,7 @@ HOME = Path(os.environ.get("HOME", "/home/llm"))
 STATE = HOME / ".local/state/browser-harness"
 LOG = STATE / "lease.log"
 LEASE_IDLE = int(os.environ.get("BH_LEASE_IDLE", "600"))      # 10 мин простоя — аренда снимается
+HANDOFF_IDLE = int(os.environ.get("BH_LEASE_HANDOFF_IDLE", "180"))  # 3 мин без вызова при ждущих — аренда уходит очереди
 TIMER_GRACE = 150                                              # крон/таймер уступает ждущим после 150 с без вызова (паузы grocery до 120 с)
 UNIT_WAIT = 600                                                # кроны и таймеры ждут до 10 мин (или своего BU_LOCK_WAIT)
 AGENT_WAIT = 90                                                # агенты по умолчанию ждут 90 с
@@ -281,13 +286,21 @@ def _expire(st, now):
     if lease:
         lease["active"] = [p for p in lease.get("active", []) if _active_alive(lease, p)]
         waiting = any(_waiter_alive(w) and w["id"] != lease["id"] for w in st["queue"])
-        kind = lease.get("kind") or ("agent" if lease["id"][:2] in ("s:", "t:", "h:") else "timer")
-        if not lease["active"] and kind == "timer" and waiting \
-                and now - lease.get("last", 0) >= TIMER_GRACE:
+        kind = _kind(lease)
+        grace = _handoff_after(lease)
+        if not lease["active"] and waiting and now - lease.get("last", 0) >= grace:
             # 27.11 00:10: таймер academl-comment-dm продлевал аренду каждым проходом и держал Chrome час,
             # агенты в очереди не дожидались. Проход таймера закончен — уступает очереди.
-            _log("RELEASE", lease, f"таймер уступил очереди: {TIMER_GRACE} с без вызова, держал с "
-                                   f"{_hm(lease.get('since', now))}, вызовов {lease.get('calls', 0)}")
+            # 29.11 21:54–22:03: агент upmove-dns-resend-1129 держал Chrome без вызовов, пока ждал владельца,
+            # агент книг стоял в очереди 9 мин. Агент без вызовов HANDOFF_IDLE при ждущих — тоже уступает.
+            # Вкладку держателя не закрываем: снимается только запись аренды.
+            nxt = next((w["name"] for w in st["queue"] if _waiter_alive(w) and w["id"] != lease["id"]), "-")
+            who = "таймер" if kind == "timer" else "держатель"
+            _log("RELEASE", lease, f"{who} уступил очереди: {grace} с без вызова (последний "
+                                   f"{_hm(lease.get('last', now))}), держал с {_hm(lease.get('since', now))}, "
+                                   f"вызовов {lease.get('calls', 0)}, следующий {nxt}")
+            st["handed_off"] = {"id": lease["id"], "name": lease["name"], "at": now,
+                                "idle": round(now - lease.get("last", now)), "to": nxt}
             st["lease"] = None
             changed = True
         elif not lease["active"] and now - lease.get("last", 0) >= LEASE_IDLE:
@@ -304,6 +317,20 @@ def _expire(st, now):
                 _log("DROP", w, f"ожидающий ушёл или номер {w.get('pid')} занят чужим процессом")
         st["queue"], changed = q, True
     return changed
+
+
+def _kind(lease):
+    return lease.get("kind") or ("agent" if lease["id"][:2] in ("s:", "t:", "h:") else "timer")
+
+
+def _handoff_after(lease):
+    """Сколько секунд без вызова держатель держит Chrome при ждущих в очереди."""
+    return min(TIMER_GRACE, HANDOFF_IDLE) if _kind(lease) == "timer" else HANDOFF_IDLE
+
+
+def _dur(sec):
+    sec = max(0, int(sec))
+    return f"{sec // 60} мин {sec % 60:02d} с" if sec >= 60 else f"{sec} с"
 
 
 def sweep(env=os.environ):
@@ -324,12 +351,21 @@ def sweep(env=os.environ):
 
 def busy_text(st, me_id, now):
     lease = st["lease"]
+    waiting = [w["name"] for w in st["queue"] if w["id"] != me_id]
+    queued = any(w["id"] != lease["id"] for w in st["queue"])
     if lease.get("active"):
-        free = f"сейчас идёт его вызов, после него аренда снимется сама через {LEASE_IDLE // 60} мин простоя"
+        free = (f"сейчас идёт его вызов, после него при ждущих в очереди аренда уйдёт очереди через "
+                f"{_dur(_handoff_after(lease))} простоя")
+    elif queued:
+        free = f"уйдёт очереди в {_hm(lease.get('last', now) + _handoff_after(lease))}, если он не продолжит"
     else:
         free = f"снимется сама в {_hm(lease.get('last', now) + LEASE_IDLE)}, если он не продолжит"
-    waiting = [w["name"] for w in st["queue"] if w["id"] != me_id]
-    s = (f"browser-harness: Chrome владельца занят задачей «{lease['name']}» ({lease.get('why') or 'без причины'}), "
+    s = ""
+    ho = st.get("handed_off") or {}
+    if ho.get("id") == me_id and now - ho.get("at", 0) < 3600:
+        s += (f"browser-harness: ваша аренда Chrome владельца ушла очереди в {_hm(ho['at'])} после "
+              f"{_dur(ho.get('idle', 0))} без вызовов (вкладка ваша осталась открытой); вы встали в очередь.\n")
+    s += (f"browser-harness: Chrome владельца занят задачей «{lease['name']}» ({lease.get('why') or 'без причины'}), "
          f"держит с {_hm(lease['since'])}, последний вызов {_hm(lease['last'])}; {free}, или раньше по finish_task(). "
          f"Код {EXIT_BUSY}.\n")
     if waiting:
@@ -380,6 +416,8 @@ def acquire(pid=None, env=os.environ, wait=None):
                                "kind": "agent" if _in_agent(env) else "timer", "boot": _boot_id()}
                 if pid:
                     _mark_active(st["lease"], pid)
+                if (st.get("handed_off") or {}).get("id") == me_id:
+                    st.pop("handed_off", None)
                 st["queue"] = [w for w in st["queue"] if w["id"] != me_id]
                 L.save()
                 _log("TAKE", st["lease"], f"ждал в очереди {now - first_try:.0f} с" if logged else "")
@@ -450,12 +488,35 @@ def release(env=os.environ, force=False, why="finish_task"):
     return True
 
 
-def status(env=os.environ):
+def snapshot(env=os.environ):
+    """Состояние очереди для людей и для пульта: держатель, простой, ожидающие."""
     now = time.time()
     with _Locked(env) as L:
         if _expire(L.st, now):
             L.save()
         st = json.loads(json.dumps(L.st))
+    lease = st.get("lease")
+    snap = {"now": now, "handoff_idle": HANDOFF_IDLE, "lease_idle": LEASE_IDLE, "holder": None, "queue": [],
+            "handed_off": st.get("handed_off")}
+    if lease:
+        idle = 0 if lease.get("active") else now - lease.get("last", now)
+        queued = any(w["id"] != lease["id"] for w in st["queue"])
+        due = None if lease.get("active") else lease.get("last", now) + (
+            _handoff_after(lease) if queued else LEASE_IDLE)
+        snap["holder"] = {"name": lease["name"], "why": lease.get("why") or "", "kind": _kind(lease),
+                          "since": lease.get("since"), "last": lease.get("last"), "calls": lease.get("calls", 0),
+                          "call_running": bool(lease.get("active")), "idle_sec": round(idle),
+                          "release_at": due, "release_reason": None if due is None else
+                          ("очередь" if queued else "простой")}
+    for w in st["queue"]:
+        snap["queue"].append({"name": w["name"], "why": w.get("why") or "", "since": w.get("since"),
+                              "wait_sec": round(now - w.get("since", now)), "pid": w.get("pid")})
+    return snap
+
+
+def status(env=os.environ):
+    snap = snapshot(env)
+    now = snap["now"]
     out = []
     try:
         import nightgate
@@ -464,16 +525,32 @@ def status(env=os.environ):
             out.append(f"Владелец за компьютером: Chrome закрыт для агентов до {hold}.")
     except Exception:
         pass
-    lease = st.get("lease")
-    if lease:
-        until = ("идёт его вызов" if lease.get("active")
-                 else f"снимется сама в {_hm(lease['last'] + LEASE_IDLE)}")
-        out.append(f"Занят: «{lease['name']}» — {lease.get('why') or '-'}; с {_hm(lease['since'])}, "
-                   f"вызовов {lease.get('calls', 0)}, последний {_hm(lease['last'])}; {until}.")
+    h = snap["holder"]
+    if h:
+        if h["call_running"]:
+            idle, until = "идёт его вызов", "держит, пока идёт вызов"
+        else:
+            idle = f"простой {_dur(h['idle_sec'])}"
+            until = (f"уйдёт очереди в {_hm(h['release_at'])}" if h["release_reason"] == "очередь"
+                     else f"снимется сама в {_hm(h['release_at'])}")
+        out.append(f"Держит: «{h['name']}» — {h['why'] or '-'}; с {_hm(h['since'])}, вызовов {h['calls']}, "
+                   f"последний {_hm(h['last'])}; {idle}; {until}.")
     else:
         out.append("Свободен.")
-    for i, w in enumerate(st["queue"], 1):
-        out.append(f"  очередь №{i}: «{w['name']}» — {w.get('why') or '-'} (ждёт с {_hm(w.get('since', now))})")
+    if snap["queue"]:
+        out.append(f"Ждут ({len(snap['queue'])}):")
+        for i, w in enumerate(snap["queue"], 1):
+            out.append(f"  №{i}: «{w['name']}» — {w['why'] or '-'} (ждёт с {_hm(w['since'] or now)}, "
+                       f"{_dur(w['wait_sec'])})")
+    else:
+        out.append("Ждут: никого.")
+    ho = snap.get("handed_off")
+    if ho and now - ho.get("at", 0) < 3600:
+        out.append(f"Последняя передача за простой: «{ho['name']}» → «{ho.get('to', '-')}» в {_hm(ho['at'])} "
+                   f"после {_dur(ho.get('idle', 0))} без вызовов.")
+    out.append(f"Правило: держатель без вызовов {_dur(HANDOFF_IDLE)} при ждущих отдаёт Chrome очереди "
+               f"(таймер — {_dur(min(TIMER_GRACE, HANDOFF_IDLE))}); без ждущих аренда снимается через "
+               f"{_dur(LEASE_IDLE)}.")
     return "\n".join(out)
 
 
@@ -485,9 +562,10 @@ def main(argv):
     ap.add_argument("--wait", type=float)
     ap.add_argument("--force", action="store_true")
     ap.add_argument("--why", default="снято вручную")
+    ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
     if a.cmd == "status":
-        print(status())
+        print(json.dumps(snapshot(), ensure_ascii=False, indent=1) if a.json else status())
         return 0
     if a.cmd == "acquire":
         return acquire(a.pid, wait=a.wait)
