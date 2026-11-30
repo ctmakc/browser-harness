@@ -238,17 +238,58 @@ class Screen:
         except Exception:
             return 0.0
 
-    def find(self, raise_windows):
-        """(x, y) кнопки «Разрешить» или None. Без менеджера окон (Xvfb) — поиск по всему экрану."""
+    def _grab(self, left, top, w, h):
+        import mss
+        import numpy as np
+        with mss.mss() as m:
+            shot = m.grab({"left": int(left), "top": int(top), "width": int(w), "height": int(h)})
+        rgb = np.frombuffer(shot.rgb, dtype=np.uint8).reshape(shot.height, shot.width, 3)
+        return (rgb @ np.array([0.299, 0.587, 0.114], dtype=np.float32)).astype(np.float32)
+
+    def _match(self, img, left, top):
+        """Центр кнопки «Разрешить» в куске экрана (те же пороги, что у chrome-allow) или None."""
+        import numpy as np
+        tpl = self.tpl
+        th, tw = tpl.shape
+        if img.shape[0] < th or img.shape[1] < tw:
+            return None
         try:
-            hit = self.ca.find(self.d, raise_windows=raise_windows)
+            import cv2
+            res = cv2.matchTemplate(img, tpl, cv2.TM_CCOEFF_NORMED)
+            _, ncc, _, (px, py) = cv2.minMaxLoc(res)
+        except ImportError:   # без OpenCV — медленный поиск chrome-allow
+            hit = self.ca.locate(left, top, img.shape[1], img.shape[0])
+            return (hit[0], hit[1]) if hit else None
+        diff = float(np.abs(img[py:py + th, px:px + tw] - tpl).mean())
+        if ncc < self.ca.MIN_NCC or diff > self.ca.MAX_DIFF:
+            return None
+        return int(left + px + tw // 2), int(top + py + th // 2)
+
+    def find(self, raise_windows):
+        """(x, y) кнопки «Разрешить» или None. Следующее окно очереди встаёт на место прежнего — сначала
+        смотрим туда (доли секунды); иначе весь экран (OpenCV); не нашли и можно поднимать окна — chrome-allow."""
+        if not hasattr(self, "tpl"):
+            from PIL import Image
+            import numpy as np
+            self.tpl = np.asarray(Image.open(self.ca.TEMPLATE).convert("L"), dtype=np.float32)
+            self.last = None
+        th, tw = self.tpl.shape
+        if self.last:
+            x0, y0 = max(0, self.last[0] - tw // 2 - 8), max(0, self.last[1] - th // 2 - 8)
+            hit = self._match(self._grab(x0, y0, tw + 16, th + 16), x0, y0)
             if hit:
-                return hit[0], hit[1]
-        except Exception:
-            pass
+                self.last = hit
+                return hit
         r = self.d.screen()
-        hit = self.ca.locate(0, 0, r.width_in_pixels, r.height_in_pixels)
-        return (hit[0], hit[1]) if hit else None
+        hit = self._match(self._grab(0, 0, r.width_in_pixels, r.height_in_pixels), 0, 0)
+        if not hit and raise_windows:
+            try:
+                h = self.ca.find(self.d, raise_windows=True)
+                hit = (h[0], h[1]) if h else None
+            except Exception:
+                pass
+        self.last = hit or self.last
+        return hit
 
     def cancel(self, x, y):
         self.ca.click_at(self.d, x - CANCEL_DX, y)

@@ -103,11 +103,11 @@ echo "   запись ожидания после рукопожатия: $(ls "
 kill -TERM "$p2"; wait_gone "$p2"
 
 echo "== new: защита живого — сирота от чужого клиента + живой ждущий демон: уборка ничего не жмёт"
-/usr/bin/python3 - "$PORT" <<'PY'
+/usr/bin/python3 - "$PORT" "$WS" <<'PY'
 import socket, sys, time
 from urllib.request import urlopen
 s = socket.create_connection(("127.0.0.1", int(sys.argv[1])))
-s.sendall(b"GET /devtools/browser HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")
+s.sendall(b"GET " + sys.argv[2].split(sys.argv[1], 1)[1].encode() + b" HTTP/1.1\r\nHost: 127.0.0.1:" + sys.argv[1].encode() + b"\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")
 time.sleep(2); s.close()
 PY
 start_daemon "$WT" 900; p3=$(dpid)
@@ -118,10 +118,10 @@ echo "   после его выхода (он сам снимает своё о�
 
 echo "== new: надгробие + чужой клиент ждёт ответа → ворота не пускают новое подключение (код 75, новых окон нет)"
 start_daemon "$WT" 900; p=$(dpid); kill -KILL "$p"; wait_gone "$p"; rm -f /tmp/bu-$NAME.pid
-/usr/bin/python3 - "$PORT" <<'PY' &
+/usr/bin/python3 - "$PORT" "$WS" <<'PY' &
 import socket, sys, time
 s = socket.create_connection(("127.0.0.1", int(sys.argv[1])))
-s.sendall(b"GET /devtools/browser HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")
+s.sendall(b"GET " + sys.argv[2].split(sys.argv[1], 1)[1].encode() + b" HTTP/1.1\r\nHost: 127.0.0.1:" + sys.argv[1].encode() + b"\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")
 time.sleep(8)
 PY
 RAW=$!; sleep 1
@@ -129,14 +129,12 @@ gate "$WT" 2>&1 | sed 's/^/      /'; echo "      allow-gate rc=${PIPESTATUS[0]}"
 wait $RAW; sleep 1
 echo "   чужой клиент ушёл, его окно и сирота — в очереди; ворота снова:"
 gate "$WT" 2>&1 | sed 's/^/      /'; echo "      allow-gate rc=${PIPESTATUS[0]}; осталось окон: $(count_prompts)"
-# ВНИМАНИЕ 30.11: этот сценарий окон пока не воспроизводит (подставной путь /devtools/browser без id — Chrome окно
-# не держит; с настоящим путём прогон завис, не разобрано). Уборку очереди из нескольких окон подтверждал ручной опыт.
-echo "== очередь сирот как 30.11 (там 73): 5 подключений, брошенных до ответа → страховочная уборка (окон не воспроизводит, см. комментарий)"
+echo "== очередь сирот как 30.11 (там 73): 5 подключений, брошенных до ответа → страховочная уборка"
 for _ in 1 2 3 4 5; do
-/usr/bin/python3 - "$PORT" <<'PY'
+/usr/bin/python3 - "$PORT" "$WS" <<'PY'
 import socket, sys, time
 s = socket.create_connection(("127.0.0.1", int(sys.argv[1])))
-s.sendall(b"GET /devtools/browser HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")
+s.sendall(b"GET " + sys.argv[2].split(sys.argv[1], 1)[1].encode() + b" HTTP/1.1\r\nHost: 127.0.0.1:" + sys.argv[1].encode() + b"\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")
 time.sleep(4); s.close()   # окно Chrome рисует не сразу; демоны ждут ≥ 6 с
 PY
 done
