@@ -30,7 +30,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-ENVS=(--setenv=BU_NAME=$NAME --setenv=BU_OWNER_LIKE=1 --setenv=BU_CDP_WS="$WS" --setenv=BH_INCIDENT="$T/bin/incident"
+ENVS=(--setenv=BH_STATE_DIR="$T/state" --setenv=BU_NAME=$NAME --setenv=BU_OWNER_LIKE=1 --setenv=BU_CDP_WS="$WS" --setenv=BH_INCIDENT="$T/bin/incident"
       --setenv=BU_CHROME_ALLOW="$T/bin/chrome-allow" --setenv=BU_ALLOW_WAIT=900 --setenv=PATH="$T/bin:/usr/bin:/bin"
       --setenv=HOME="$HOME" --setenv=XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}")
 timer_run() {   # один «проход таймера»: oneshot-юнит, после выхода systemd гасит всю его группу процессов

@@ -212,6 +212,12 @@ class Daemon:
             **({"open_timeout": float(os.environ.get("BU_ALLOW_WAIT", "21600"))} if OWNER_CHROME else {}))
         nag = None
         if OWNER_CHROME:
+            # 30.11: окно «Разрешить» умершего демона остаётся в Chrome навсегда (73 сироты за 27–29.11).
+            # Под замком уборщика: надгробия этого Chrome → сначала убрать очередь; не вышло — не подключаться.
+            # Потом запись ожидания (pid + адрес): умрём до ответа — finally в __main__ снимет своё окно.
+            why = await asyncio.to_thread(_allow_before_connect, url)
+            if why:
+                raise RuntimeError(f"orphan-allow: {why}")
             log("waiting for owner to click «Разрешить» in Chrome (if the prompt is shown)")
             # 3) Рукопожатие висит дольше 6 с → окно «Разрешить» ждёт владельца: кнопка ему в Telegram
             #    (chrome-allow notify, сам не чаще раза в 10 мин; нажатие жмёт окно через бот ОСМОЗГ).
@@ -244,6 +250,10 @@ class Daemon:
         finally:
             if nag:
                 nag.cancel()
+        if OWNER_CHROME:
+            import allow_sweep
+            allow_sweep.clear_wait(NAME, os.getpid())   # рукопожатие прошло — нашего окна в очереди нет
+            log("handshake done, allow-wait record cleared")
         await self.attach_first_page()
         await self.tab_guard()
         # Chrome перезапустили / WS оборвался → демон выходит, следующий вызов ensure_daemon поднимет
@@ -585,6 +595,42 @@ def already_running():
         return False
 
 
+SWEEP_PY = os.path.join(os.path.dirname(os.path.abspath(__file__)), "allow_sweep.py")
+
+
+def _allow_before_connect(url):
+    """Перед рукопожатием с Chrome владельца (в потоке): None — подключаемся, строка — причина отказа."""
+    import subprocess, allow_sweep
+    with allow_sweep.locked(wait=120):
+        r = subprocess.run(["/usr/bin/python3", "-I", SWEEP_PY, "before-connect", "--nolock",
+                            "--name", NAME, "--ws", url, "--pid", str(os.getpid())],
+                           capture_output=True, text=True, timeout=110)
+        if r.returncode == 75:
+            return (r.stdout or r.stderr).strip() or "окно «Разрешить» умершего демона не убрано"
+        if r.returncode != 0:
+            log(f"allow before-connect rc={r.returncode}: {(r.stderr or r.stdout).strip()[-300:]}")
+        allow_sweep.write_wait(NAME, os.getpid(), url)
+    return None
+
+
+def _allow_after_death():
+    """Демон выходит, не дождавшись «Разрешить»: снять своё окно в Chrome (allow_sweep after-death)."""
+    try:
+        import subprocess, allow_sweep
+        rec = allow_sweep.read_wait(NAME)
+        if not rec or rec.get("pid") != os.getpid():
+            return
+        for _sig in (signal.SIGTERM, signal.SIGHUP):
+            signal.signal(_sig, signal.SIG_IGN)   # уборка короткая; второй SIGTERM не должен её оборвать
+        log("exiting before «Разрешить» was answered -> cancelling own prompt (allow_sweep after-death)")
+        r = subprocess.run(["/usr/bin/python3", "-I", SWEEP_PY, "after-death", "--name", NAME,
+                            "--pid", str(os.getpid()), "--ws", rec.get("ws", "")],
+                           capture_output=True, text=True, timeout=180)
+        log(f"after-death rc={r.returncode} {(r.stdout or r.stderr).strip()[-300:]}")
+    except Exception as e:
+        log(f"after-death: {e}")
+
+
 def _early_term(signum, frame):
     # SIGTERM/SIGHUP пока ждём рукопожатия (обработчики цикла ставятся после start): выйти через finally,
     # чтобы pid-файл не оставался от мёртвого процесса.
@@ -607,6 +653,8 @@ if __name__ == "__main__":
         log(f"fatal: {e}")
         sys.exit(1)
     finally:
+        if OWNER_CHROME:
+            _allow_after_death()
         stop_remote()
         try: os.unlink(PID)
         except FileNotFoundError: pass

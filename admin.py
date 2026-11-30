@@ -181,6 +181,9 @@ def ensure_daemon(wait=60.0, name=None, env=None):
         if daemon_alive(name):
             return
         if p.poll() is not None:
+            # 30.11: демон не подключился — в Chrome висит окно «Разрешить» умершего демона, убрать не вышло.
+            if _owner_chrome(name) and "orphan-allow:" in (_log_tail(name) or ""):
+                raise AllowPending(_log_tail(name).split("orphan-allow:", 1)[1].strip())
             break
         # Chrome владельца показал окно «Разрешить» (рукопожатие висит >6 с, демон позвал chrome-allow):
         # дальше не ждём — демон остаётся ждать клика один, вызывающий выходит с AllowPending (код 75).
@@ -425,4 +428,19 @@ if __name__ == "__main__":
             print("browser-harness: " + _pending_msg(None, pid), file=sys.stderr)
             note_allow_pending(None, pid)
             sys.exit(75)
+        # 30.11: демон умер, не дождавшись «Разрешить» (надгробие allow-wait-*.json) → его окно ещё в Chrome.
+        # Сначала убрать очередь (allow_sweep), не вышло — 75 без нового подключения и нового окна.
+        if _owner_chrome():
+            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+            import allow_sweep
+            if allow_sweep.tombstones():
+                try:
+                    with allow_sweep.locked(wait=120):
+                        why = allow_sweep.before_connect(NAME, allow_sweep.owner_ws())
+                except Exception as e:
+                    why = f"уборка окон «Разрешить» не прошла: {e}"
+                if why:
+                    print("browser-harness: " + why + " Кроны и таймеры: код 75, проход пропустить тихо.", file=sys.stderr)
+                    note_allow_pending(None, None, why=why)
+                    sys.exit(75)
         sys.exit(0)
