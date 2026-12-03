@@ -71,25 +71,60 @@ def _site_gate(req):
     sitegate.check(url)
 
 
-def _ctx_gate(req):
-    # 03.12, владелец: «куча открытых вкладок браузеров какого-то хера пустых». Агент Webflow (OPM) на каждый
-    # заход создавал Target.createBrowserContext — у каждого такого контекста в Chrome владельца своё окно; уборка
-    # его не находила (вкладку уже увёл на about:blank finish_task), за ночь 02:02–05:32 осталось 20 пустых окон.
-    # В Chrome владельца новый изолированный контекст — только с причиной BH_NEW_CONTEXT_WHY и уборкой своего
-    # контекста (Target.disposeBrowserContext) в finally. Вход клиента под чужим логином — Chrome Тани (tanya-harness).
-    if NAME != "default" or req.get("method") != "Target.createBrowserContext": return
-    if os.environ.get("BH_NEW_CONTEXT_WHY", "").strip(): return
-    # Единственный постоянный контекст mstinnova (fb-mstinnova-relogin: id в ~/.local/state/fb-mstinnova-ctx,
-    # переиспользуется, окно за краем экрана) — свой, пропускаем.
-    if "mstinnova" in os.environ.get("BH_OWNER_WHY", ""): return
-    raise RuntimeError("browser-harness: Target.createBrowserContext в Chrome владельца закрыт (03.12): каждый контекст "
-                       "открывает ему новое окно. Чужой вход — tanya-harness; если без контекста никак — "
-                       "BH_NEW_CONTEXT_WHY=\"<зачем>\" и disposeBrowserContext в finally.")
+# --- изолированные контексты (03.12.2026) ---
+# Причина 20 пустых окон у владельца 03.12: агент создавал Target.createBrowserContext на каждый заход, а убрать
+# их было некому — finish_task уводил только вкладку, демон про контексты не знал. Теперь каждый контекст,
+# созданный через helpers, записывается (кто и когда), finish_task() агента закрывает свои, а любой следующий
+# скрипт закрывает чужие брошенные старше BU_CTX_TTL (по умолчанию 2 ч). Постоянные контексты с id в
+# ~/.local/state/*-ctx (mstinnova и т.п.) не трогаются. Запрета нет: контекст можно, бросить его — нельзя.
+_CTX_FILE = Path.home() / ".local/state/browser-harness" / f"ctx-{NAME}.json"
+_CTX_TTL = float(os.environ.get("BU_CTX_TTL", "7200"))
+_CTX_SWEPT = False
+
+
+def _ctx_load():
+    try: return json.loads(_CTX_FILE.read_text())
+    except Exception: return {}
+
+
+def _ctx_save(d):
+    try:
+        _CTX_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = _CTX_FILE.with_suffix(".tmp"); tmp.write_text(json.dumps(d)); tmp.replace(_CTX_FILE)
+    except Exception: pass
+
+
+def _ctx_protected():
+    out = set()
+    for f in (Path.home() / ".local/state").glob("*-ctx"):
+        try: out.add(f.read_text().strip())
+        except Exception: pass
+    return out
+
+
+def _ctx_dispose(ids):
+    d = _ctx_load(); keep = _ctx_protected(); n = 0
+    for c in ids:
+        if c in keep: continue
+        try: _send({"method": "Target.disposeBrowserContext", "params": {"browserContextId": c}, "session_id": None}); n += 1
+        except Exception: pass
+        d.pop(c, None)
+    _ctx_save(d)
+    return n
+
+
+def _ctx_sweep():
+    """Раз на процесс: закрыть брошенные контексты других агентов старше _CTX_TTL."""
+    global _CTX_SWEPT
+    if _CTX_SWEPT: return
+    _CTX_SWEPT = True
+    d = _ctx_load(); now = time.time()
+    old = [c for c, v in d.items() if v.get("agent") != AGENT and now - v.get("at", now) > _CTX_TTL]
+    if old: _ctx_dispose(old)
 
 
 def _send(req):
     _night_gate()
-    _ctx_gate(req)
     _site_gate(req)
     _lease()
     if AGENT: req = {**req, "agent": AGENT}
@@ -110,7 +145,13 @@ def _send(req):
 
 def cdp(method, session_id=None, **params):
     """Raw CDP. cdp('Page.navigate', url='...'), cdp('DOM.getDocument', depth=-1)."""
-    return _send({"method": method, "params": params, "session_id": session_id}).get("result", {})
+    if method == "Target.createBrowserContext": _ctx_sweep()
+    r = _send({"method": method, "params": params, "session_id": session_id}).get("result", {})
+    if method == "Target.createBrowserContext" and r.get("browserContextId"):
+        d = _ctx_load(); d[r["browserContextId"]] = {"agent": AGENT, "at": time.time()}; _ctx_save(d)
+    elif method == "Target.disposeBrowserContext":
+        d = _ctx_load(); d.pop(params.get("browserContextId"), None); _ctx_save(d)
+    return r
 
 
 def drain_events():  return _send({"meta": "drain_events"})["events"]
@@ -326,15 +367,21 @@ def finish_task():
     """Конец ЗАДАЧИ (не скрипта): увести свою вкладку на about:blank (страница выгружается) и снять
     аренду Chrome владельца (lease.py) — следующая задача в очереди заходит сразу.
     Саму вкладку не закрываем: демон помнит её id, а простоявшую 30 мин закроет сам."""
+    handoff = False
     try:
         if not AGENT: return
         try:
             if (js("document.title") or "").lstrip().startswith("\U0001F449"):
+                handoff = True
                 return  # вкладка-передача владельцу («👉 …»): форма ждёт его капчу/клик, не выгружать
         except Exception:
             pass
         goto("about:blank")
     finally:
+        try:
+            mine = [c for c, v in _ctx_load().items() if AGENT and v.get("agent") == AGENT]
+            if mine and not handoff: _ctx_dispose(mine)   # свои изолированные контексты (и их окна) — вместе с задачей
+        except Exception: pass
         _lease_release()
 
 
