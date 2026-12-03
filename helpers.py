@@ -60,8 +60,37 @@ def _lease():
     _LEASE_AT = time.time()
 
 
+def _site_gate(req):
+    # 28.11: в Chrome владельца агенты открывают только сайты с его входом (sitegate.py), остальное — браузеры Тани.
+    m = req.get("method")
+    url = (req.get("params") or {}).get("url") if m in ("Page.navigate", "Target.createTarget") else None
+    if not url: return
+    import sys as _sys
+    _sys.path.insert(0, str(Path(__file__).parent))
+    import sitegate
+    sitegate.check(url)
+
+
+def _ctx_gate(req):
+    # 03.12, владелец: «куча открытых вкладок браузеров какого-то хера пустых». Агент Webflow (OPM) на каждый
+    # заход создавал Target.createBrowserContext — у каждого такого контекста в Chrome владельца своё окно; уборка
+    # его не находила (вкладку уже увёл на about:blank finish_task), за ночь 02:02–05:32 осталось 20 пустых окон.
+    # В Chrome владельца новый изолированный контекст — только с причиной BH_NEW_CONTEXT_WHY и уборкой своего
+    # контекста (Target.disposeBrowserContext) в finally. Вход клиента под чужим логином — Chrome Тани (tanya-harness).
+    if NAME != "default" or req.get("method") != "Target.createBrowserContext": return
+    if os.environ.get("BH_NEW_CONTEXT_WHY", "").strip(): return
+    # Единственный постоянный контекст mstinnova (fb-mstinnova-relogin: id в ~/.local/state/fb-mstinnova-ctx,
+    # переиспользуется, окно за краем экрана) — свой, пропускаем.
+    if "mstinnova" in os.environ.get("BH_OWNER_WHY", ""): return
+    raise RuntimeError("browser-harness: Target.createBrowserContext в Chrome владельца закрыт (03.12): каждый контекст "
+                       "открывает ему новое окно. Чужой вход — tanya-harness; если без контекста никак — "
+                       "BH_NEW_CONTEXT_WHY=\"<зачем>\" и disposeBrowserContext в finally.")
+
+
 def _send(req):
     _night_gate()
+    _ctx_gate(req)
+    _site_gate(req)
     _lease()
     if AGENT: req = {**req, "agent": AGENT}
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -92,6 +121,7 @@ def goto(url):
     # Page.navigate висит, пока открыт диалог beforeunload («уйти без сохранения?» — LinkedIn admin/edit
     # и любые формы). Агент уходит со страницы намеренно, поэтому такой диалог принимаем сами.
     import threading
+    _site_gate({"method": "Page.navigate", "params": {"url": url}})   # до потока: SystemExit из потока не долетает
     res = {}
     def nav():
         try: res["r"] = cdp("Page.navigate", url=url)
@@ -192,6 +222,7 @@ def new_tab(url="about:blank"):
     # Always create blank, then goto: passing url to createTarget races with
     # attach, so the brief about:blank is "complete" by the time the caller
     # polls and wait_for_load() returns before navigation actually starts.
+    _site_gate({"method": "Page.navigate", "params": {"url": url}})   # 28.11: до пустой вкладки
     tid = cdp("Target.createTarget", url="about:blank")["targetId"]
     switch_tab(tid)
     if url != "about:blank":
@@ -213,6 +244,7 @@ def background_tab(url="about:blank"):
         close_tab(tid)
         switch_tab(saved["targetId"])   # restore user's visible tab
     """
+    _site_gate({"method": "Page.navigate", "params": {"url": url}})   # 28.11: до пустой вкладки
     tid = cdp("Target.createTarget", url="about:blank")["targetId"]
     sid = cdp("Target.attachToTarget", targetId=tid, flatten=True)["sessionId"]
     _send({"meta": "set_session", "session_id": sid, "target_id": tid})
