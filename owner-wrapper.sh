@@ -7,6 +7,12 @@ export HOME="${BROWSER_HARNESS_HOME:-/home/llm}"
 BH_DIR="${BH_DIR:-/home/llm/Developer/browser-harness}"
 BH_VENV=/home/llm/Developer/browser-harness/.venv
 
+# Состояние очереди на Chrome владельца (29.11): browser-harness lease status [--json] — держатель, простой,
+# ожидающие, когда Chrome уйдёт очереди. Без ворот и без подключения к Chrome.
+if [[ "${1:-}" == "lease" ]]; then
+  exec /usr/bin/python3 -I "$BH_DIR/lease.py" "${@:2}"
+fi
+
 # Срок аренды проверяет каждый вызов, до всех ворот (29.11, bh-lease-idle-hold-1129): ворота ниже отбивают
 # вызовы кодом 75 раньше lease.py acquire, и без этой строки просроченную аренду снимал только следующий,
 # кто дошёл до acquire (ночью 29.11 — через 2 ч 15 мин). Сбой проверки вызов не останавливает.
@@ -54,7 +60,8 @@ fi
 /usr/bin/python3 -I "$BH_DIR/admin.py" allow-gate || exit $?
 
 # Аренда Chrome владельца на задачу (26.11, владелец: «раздублитесь, договоритесь друг с другом»): lease.py.
-# Первый вызов задачи берёт аренду, каждый следующий её продлевает; finish_task() и 10 мин простоя снимают.
+# Первый вызов задачи берёт аренду, каждый следующий её продлевает; finish_task() и 10 мин простоя снимают;
+# при ждущих в очереди держатель без вызовов 3 мин (BH_LEASE_HANDOFF_IDLE) отдаёт Chrome очереди, вкладка остаётся.
 # Чужая задача держит → агент ждёт до BH_LEASE_WAIT сек (90), крон/таймер не ждёт; не дождались — код 75
 # с именем держателя и временем. Журнал ~/.local/state/browser-harness/lease.log. Статус: python3 lease.py status.
 /usr/bin/python3 -I "$BH_DIR/lease.py" acquire --pid $$ || exit $?
