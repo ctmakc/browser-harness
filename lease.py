@@ -15,9 +15,11 @@
     бывшего держателя встаёт в очередь и узнаёт из кода 75, что аренда ушла за простой.
   * Держит крон/таймер, а в очереди ждут: через TIMER_GRACE (150 с) без его вызова аренда уходит очереди
     (иначе таймер с проходом каждые 5 мин держит Chrome вечно).
-  * Предел держания таймера (30.11, BH_LEASE_HOLD_CAP, 15 мин): держит крон/таймер дольше 15 мин подряд, а в
-    очереди ждут — аренда уходит первому в очереди после его текущего шага (идущий вызов не прерываем), его
-    следующий вызов встаёт в конец очереди. Иначе таймер с шагами чаще 150 с держит Chrome весь прогон
+  * Предел держания (BH_LEASE_HOLD_CAP, 10 мин; 30.11 — только таймер и 15 мин, 05.12 — любой держатель и 10 мин):
+    держит кто угодно, крон, таймер или агент, дольше 10 мин подряд, а в очереди ждут — аренда уходит первому в
+    очереди после его текущего вызова (идущий вызов не прерываем), его следующий вызов встаёт в конец очереди.
+    05.12 00:01–00:29 gsc-request-indexing и 04.12 23:24–23:37 mmix-ad-comments делали вызов за вызовом,
+    уступка за простой не срабатывала, агенты и omni-tiktok стояли в очереди. Иначе таймер с шагами чаще 150 с держит Chrome весь прогон
     (29–30.11: gsc-request-indexing 23:54–00:39, 58 вызовов; gsc-validate-night дважды 75, Messenger без проходов).
   * Остальные встают в очередь: агенты ждут до BH_LEASE_WAIT сек (90), кроны и таймеры — до 10 мин, но не дольше
     своего BU_LOCK_WAIT (27.11, фронт: таймеры на 75 писали инциденты); не дождались — код 75 и строка «занято: кем, зачем, до скольки, ваше место в очереди».
@@ -48,10 +50,10 @@ try:                                                           # 3 мин без
     HANDOFF_IDLE = max(1, int(float(os.environ.get("BH_LEASE_HANDOFF_IDLE", "180"))))
 except ValueError:
     HANDOFF_IDLE = 180
-try:                                                           # таймер дольше 15 мин подряд при ждущих — аренда уходит очереди
-    HOLD_CAP = max(1, int(float(os.environ.get("BH_LEASE_HOLD_CAP", "900"))))
+try:                                                           # любой держатель дольше 10 мин подряд при ждущих — аренда уходит очереди
+    HOLD_CAP = max(1, int(float(os.environ.get("BH_LEASE_HOLD_CAP", "600"))))
 except ValueError:
-    HOLD_CAP = 900
+    HOLD_CAP = 600
 TIMER_GRACE = 150                                              # крон/таймер уступает ждущим после 150 с без вызова (паузы grocery до 120 с)
 UNIT_WAIT = 600                                                # кроны и таймеры ждут до 10 мин (или своего BU_LOCK_WAIT)
 AGENT_WAIT = 90                                                # агенты по умолчанию ждут 90 с
@@ -314,14 +316,17 @@ def _expire(st, now):
                                 "idle": round(now - lease.get("last", now)), "to": nxt}
             st["lease"] = None
             changed = True
-        elif not lease["active"] and waiting and kind == "timer" and now - lease.get("since", now) >= HOLD_CAP:
+        elif not lease["active"] and waiting and now - lease.get("since", now) >= HOLD_CAP:
             # 29–30.11: gsc-request-indexing держал Chrome 23:54–00:39 (58 вызовов, паузы меньше 150 с), ждущие
             # получали 75. Таймер дольше HOLD_CAP подряд при ждущих отдаёт Chrome после текущего шага (идущий
             # вызов не трогаем: active пуст), его следующий вызов встаёт в конец очереди.
             nxt = next((w["name"] for w in st["queue"] if _waiter_alive(w) and w["id"] != lease["id"]), "-")
-            _log("RELEASE", lease, f"предел держания {_dur(HOLD_CAP)}: таймер держал с {_hm(lease.get('since', now))} "
+            # 05.12: предел для любого держателя — агент, который опрашивает страницу каждые 16 с, тоже держал
+            # Chrome без конца (upmove 29.11, yt-studio-night 00:12–01:01).
+            who = "таймер" if kind == "timer" else "держатель"
+            _log("RELEASE", lease, f"предел держания {_dur(HOLD_CAP)}: {who} держал с {_hm(lease.get('since', now))} "
                                    f"({_dur(now - lease.get('since', now))}), вызовов {lease.get('calls', 0)}, "
-                                   f"отпущен после шага, следующий {nxt}; таймер — в конец очереди")
+                                   f"отпущен после вызова, следующий {nxt}; {who} — в конец очереди")
             st["handed_off"] = {"id": lease["id"], "name": lease["name"], "at": now, "reason": "cap",
                                 "held": round(now - lease.get("since", now)),
                                 "idle": round(now - lease.get("last", now)), "to": nxt}
@@ -355,8 +360,7 @@ def _handoff_after(lease):
 def _queue_release_at(lease, now):
     """Когда аренда уйдёт очереди, если держатель не продолжит: простой или предел держания таймера."""
     t = lease.get("last", now) + _handoff_after(lease)
-    if _kind(lease) == "timer":
-        t = min(t, max(lease.get("since", now) + HOLD_CAP, now))
+    t = min(t, max(lease.get("since", now) + HOLD_CAP, now))
     return t
 
 
@@ -386,7 +390,7 @@ def _handed_text(st, me_id, now):
     s = ""
     ho = st.get("handed_off") or {}
     if ho.get("id") == me_id and now - ho.get("at", 0) < 3600 and ho.get("reason") == "cap":
-        s += (f"browser-harness: ваша аренда Chrome владельца ушла очереди в {_hm(ho['at'])}: таймер держал "
+        s += (f"browser-harness: ваша аренда Chrome владельца ушла очереди в {_hm(ho['at'])}: задача держала "
               f"{_dur(ho.get('held', 0))} подряд при ждущих (предел {_dur(HOLD_CAP)}); ваши вызовы теперь в конце очереди.\n")
     elif ho.get("id") == me_id and now - ho.get("at", 0) < 3600:
         s += (f"browser-harness: ваша аренда Chrome владельца ушла очереди в {_hm(ho['at'])} после "
@@ -401,7 +405,7 @@ def busy_text(st, me_id, now):
     if lease.get("active"):
         free = (f"сейчас идёт его вызов, после него при ждущих в очереди аренда уйдёт очереди через "
                 f"{_dur(_handoff_after(lease))} простоя")
-        if _kind(lease) == "timer" and queued:
+        if queued:
             free += f" или сразу, если он держит дольше {_dur(HOLD_CAP)} (с {_hm(lease['since'] + HOLD_CAP)})"
 
     elif queued:
@@ -597,7 +601,8 @@ def status(env=os.environ):
                    f"после {_dur(ho.get('idle', 0))} без вызовов.")
     out.append(f"Правило: держатель без вызовов {_dur(HANDOFF_IDLE)} при ждущих отдаёт Chrome очереди "
                f"(таймер — {_dur(min(TIMER_GRACE, HANDOFF_IDLE))}); без ждущих аренда снимается через "
-               f"{_dur(LEASE_IDLE)}; таймер при ждущих держит не дольше {_dur(HOLD_CAP)} подряд.")
+               f"{_dur(LEASE_IDLE)}; при ждущих любой держатель держит не дольше {_dur(HOLD_CAP)} подряд "
+               f"(отдаёт после текущего вызова и встаёт в конец очереди).")
     return "\n".join(out)
 
 
