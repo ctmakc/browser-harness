@@ -55,7 +55,7 @@ try:                                                           # любой де
 except ValueError:
     HOLD_CAP = 600
 TIMER_GRACE = 150                                              # крон/таймер уступает ждущим после 150 с без вызова (паузы grocery до 120 с)
-UNIT_WAIT = 600                                                # кроны и таймеры ждут до 10 мин (или своего BU_LOCK_WAIT)
+UNIT_WAIT = int(os.environ.get("BH_LEASE_UNIT_WAIT", "600"))                                               # кроны и таймеры ждут до 10 мин (или своего BU_LOCK_WAIT)
 AGENT_WAIT = 90                                                # агенты по умолчанию ждут 90 с
 EXIT_BUSY = 75                                                 # EX_TEMPFAIL, как у nightgate и flock
 POLL = 2.0
@@ -430,6 +430,7 @@ def acquire(pid=None, env=os.environ, wait=None):
     me_id, me_name = holder(env)
     why = (env.get("BH_OWNER_WHY") or env.get("BU_AGENT") or "").strip()
     pid = int(os.getppid() if pid is None else pid)   # 0 — процесс не держит аренду живой (только продление)
+    patient_cap = wait is None and "BH_LEASE_WAIT" not in env and not _in_agent(env)
     wait = is_waiter_patient(env) if wait is None else wait
     first_try = time.time()
     deadline = first_try + wait
@@ -470,6 +471,16 @@ def acquire(pid=None, env=os.environ, wait=None):
                 L.save()
                 _log("TAKE", st["lease"], f"ждал в очереди {now - first_try:.0f} с" if logged else "")
                 return 0
+            ho = st.get("handed_off") or {}
+            if patient_cap and ho.get("id") == me_id and ho.get("reason") == "cap" and now - ho.get("at", 0) < 3600:
+                # 05.12: таймер, отпущенный по пределу, ждёт возврата дольше обычных 10 мин — новый держатель тоже
+                # может держать до предела плюс вызов; но не дольше своего BU_LOCK_WAIT (внешний timeout скрипта)
+                try:
+                    own = float(env.get("BU_LOCK_WAIT", UNIT_WAIT))
+                except ValueError:
+                    own = float(UNIT_WAIT)
+                deadline = max(deadline, first_try + min(own, HOLD_CAP + 120))
+                patient_cap = False
             timed_out = now >= deadline
             mine_pos = next((i for i, w in enumerate(st["queue"]) if w["id"] == me_id), None)
             if timed_out:                                # уходим — место в очереди освобождаем
@@ -491,7 +502,7 @@ def acquire(pid=None, env=os.environ, wait=None):
                      f"держит {who}" + (f", жду до {wait:.0f} с" if wait > 0 else ", проход пропущен"))
             if timed_out:
                 if wait > 0:
-                    _log("BUSY75", {"name": me_name, "why": why}, f"не дождался за {wait:.0f} с, держит {who}")
+                    _log("BUSY75", {"name": me_name, "why": why}, f"не дождался за {deadline - first_try:.0f} с, держит {who}")
                 if lease:
                     sys.stderr.write(busy_text(st, me_id, now))
                 else:

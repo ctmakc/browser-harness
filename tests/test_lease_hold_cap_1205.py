@@ -115,7 +115,10 @@ def run(kind):
         if ls.get("name") == "A":
             max_hold = max(max_hold, time.time() - ls.get("since", time.time()))
         time.sleep(0.2)
-    rc_b = b.wait(timeout=5) if b.poll() is None else b.returncode
+    try:
+        rc_b = b.wait(timeout=5)
+    except subprocess.TimeoutExpired:            # старый код: B всё ещё ждёт за A
+        rc_b = None
     b_took = time.time()
     ls = state().get("lease") or {}
     took_rel = b_took - a_since
