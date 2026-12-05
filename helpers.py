@@ -696,3 +696,14 @@ def http_get(url, headers=None, timeout=20.0):
         data = r.read()
         if r.headers.get("Content-Encoding") == "gzip": data = gzip.decompress(data)
         return data.decode()
+
+
+# --- человеческие действия (04.12.2026, «он должен водить мышкой, он должен подтупливать») ---
+# human_click / human_fill / human_type / human_scroll / human_idle / human_wait_page — см. human.py.
+try:
+    import sys as _sys_h
+    if str(Path(__file__).parent) not in _sys_h.path:
+        _sys_h.path.insert(0, str(Path(__file__).parent))
+    from human import *  # noqa: F401,F403
+except Exception as _e_h:  # помощник не должен ронять харнесс
+    print("helpers: human.py не загрузился:", _e_h)
