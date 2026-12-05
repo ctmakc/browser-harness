@@ -102,10 +102,30 @@ class _OsCursor:
 
     def close(self):
         try:
+            self.p.stdin.write("state\n"); self.p.stdin.flush()
+            if (self.p.stdout.readline() or "").strip() == "user":
+                hlog("владелец взял мышь — системный курсор отпустил до конца скрипта")
+                _oslog("owner grabbed mouse, released")
+        except Exception:
+            pass
+        try:
             self.p.stdin.write("q\n"); self.p.stdin.flush(); self.p.wait(2)
         except Exception:
             try: self.p.kill()
             except Exception: pass
+
+
+_IDLE_S = int(os.environ.get("BH_HUMAN_IDLE_S", "120"))
+
+
+def _oslog(msg):
+    """Журнал, когда агент брал системный курсор владельца: ~/.local/state/browser-harness/os-cursor.log."""
+    try:
+        p = Path.home() / ".local/state/browser-harness/os-cursor.log"
+        with p.open("a") as fh:
+            fh.write(f"{time.strftime('%F %T')}\t{_h.AGENT or _h.NAME}\t{msg}\n")
+    except OSError:
+        pass
 
 
 def _os_cursor():
@@ -123,6 +143,15 @@ def _os_cursor():
         if _MODE != "os" and not (g["vis"] == "visible" and g["focus"]):
             hlog("системный курсор не двигаю: окно Chrome не в фокусе (события мыши страница получает)")
             c.close(); return None
+        # 05.12, владелец: «подлагивания мышки». Наш XTest-курсор дёргал его мышь, пока он сам за машиной.
+        # Двигаем системный курсор, только если он не трогал мышь и клавиатуру IDLE_S секунд; иначе — только CDP.
+        c.p.stdin.write("idle\n"); c.p.stdin.flush()
+        idle = int((c.p.stdout.readline() or "0").strip() or 0)
+        if _MODE != "os" and idle < _IDLE_S * 1000:
+            hlog(f"системный курсор не двигаю: владелец за машиной (трогал мышь/клавиатуру {idle / 1000:.0f} с назад)")
+            _oslog(f"skip idle={idle}")
+            c.close(); return None
+        _oslog(f"use idle={idle}")
         _os = c
         import atexit; atexit.register(c.close)
         hlog(f"системный курсор: окно {g['sx']},{g['sy']} {g['ow']}x{g['oh']}, масштаб {g['dpr']}")
