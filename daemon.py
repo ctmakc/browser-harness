@@ -2,6 +2,10 @@
 import asyncio, json, os, re, signal, socket, sys, time, urllib.parse, urllib.request
 from collections import deque
 from pathlib import Path
+try:
+    sys.path.insert(0, str(Path(__file__).parent)); from sitegate import owner_site as _owner_site
+except Exception:
+    def _owner_site(url): return False
 
 from cdp_use.client import CDPClient
 
@@ -392,7 +396,13 @@ class Daemon:
         вкладки eGain/Meridian/Akamai пропадали через 30 мин, владелец находил пустоту)."""
         try:
             r = await asyncio.wait_for(self.cdp.send_raw("Target.getTargetInfo", {"targetId": tid}), timeout=5)
-            return (r.get("targetInfo") or {}).get("title", "").lstrip().startswith("\U0001F449")
+            info = r.get("targetInfo") or {}
+            if info.get("title", "").lstrip().startswith("\U0001F449"):
+                return True
+            # 02.12: владелец вошёл в RBC во вкладке агента (фоновая вкладка в его окне), агент ушёл —
+            # демон закрыл её по простою вместе с кабинетом банка. Вкладку на сайте с личным входом
+            # владельца (sitegate.OWNER_LOGIN_SITES) считаем его: не закрываем, только забываем.
+            return _owner_site(info.get("url", ""))
         except Exception:
             return False
 
@@ -402,7 +412,7 @@ class Daemon:
             if now - a["last"] < AGENT_IDLE: continue
             del self.agents[agent]
             if a.get("own") and await self._is_handoff(a["own"]):
-                log(f"agent {agent[:12]}: idle, handoff tab kept for owner"); continue
+                log(f"agent {agent[:12]}: idle, handoff/owner-site tab kept for owner"); continue
             if a.get("own"):
                 try: await self.cdp.send_raw("Target.closeTarget", {"targetId": a["own"]})
                 except Exception: pass
