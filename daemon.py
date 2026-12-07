@@ -52,6 +52,17 @@ TAB_LIMIT = int(os.environ.get("BU_TAB_LIMIT", "10"))
 ADS_IDLE = int(os.environ.get("BU_ADS_IDLE", "120"))
 ADS_RX = re.compile(r"^https?://(adsmanager\.facebook\.com/|(business|www)\.facebook\.com/adsmanager)", re.I)
 SWEEP_EVERY = float(os.environ.get("BU_SWEEP_EVERY", "15"))
+# Закрывать вкладки демон может только свои (06.12.2026). Агент сделал switch_tab на вкладку владельца
+# web.telegram.org/k/, Page.captureScreenshot завис на 60 с, и ветка таймаута закрыла её — вместе с входом в Telegram.
+# Правило одно на все пути (таймаут, простой агента, выход демона, Ads Manager, страж вкладок): закрывается только
+# вкладка из self.created — её создал этот демон (своя вкладка агента, Target.createTarget через демон, всплывающее
+# окно из такой вкладки). Чужую вкладку демон только отцепляет (Target.detachFromTarget своей сессии) и забывает.
+# Единственное место с Target.closeTarget в демоне — Daemon._close_tab.
+# Явный запрос агента закрыть вкладку (close_tab, Page.close, Browser.close) на Chrome владельца проходит то же правило:
+# чужую вкладку закрыть нельзя. BU_GUARD_CLOSE=1 включает это и на другом Chrome (тесты).
+CLOSE_REFUSED = ("закрывать можно только вкладки, открытые через демон (свои вкладки агента); чужую вкладку владельца "
+                 "не закрываем (06.12: таймаут скрина закрыл его web.telegram.org). Уйди с неё: switch_tab на свою "
+                 "вкладку или finish_task().")
 PROFILES = [
     Path.home() / "Library/Application Support/Google/Chrome",
     Path.home() / "Library/Application Support/Microsoft Edge",
@@ -84,6 +95,7 @@ API_KEY = os.environ.get("BROWSER_USE_API_KEY")
 DL_METHODS = ("Browser.setDownloadBehavior", "Page.setDownloadBehavior")
 OWNER_CHROME = (NAME == "default" and not os.environ.get("BU_CDP_WS") and not REMOTE_ID) \
     or os.environ.get("BU_OWNER_LIKE") == "1"   # проверка поведения Chrome владельца на своём профиле (tests/allow_once_e2e.sh)
+GUARD_CLOSE = OWNER_CHROME or os.environ.get("BU_GUARD_CLOSE") == "1"
 DL_BLOCKED = ("setDownloadBehavior запрещён на Chrome владельца: ломает «Открыть»/«Показать в папке» до перезапуска Chrome. "
               "Качай helpers.fetch_file(url) или download(trigger) — они берут байты через fetch страницы.")
 
@@ -181,6 +193,7 @@ class Daemon:
         if not pages:
             # No real pages — create one instead of attaching to omnibox popup
             tid = (await self.cdp.send_raw("Target.createTarget", {"url": "about:blank"}))["targetId"]
+            self.created[tid] = "-"
             log(f"no real pages found, created about:blank ({tid})")
             pages = [{"targetId": tid, "url": "about:blank", "type": "page"}]
         self.session = (await self.cdp.send_raw(
@@ -316,11 +329,7 @@ class Daemon:
         idle = idle[:max(0, len(pages) - 1)]
         closed = 0
         for t in idle:
-            try:
-                await asyncio.wait_for(self.cdp.send_raw("Target.closeTarget", {"targetId": t["targetId"]}), timeout=5)
-                closed += 1
-            except Exception:
-                pass
+            closed += await self._close_tab(t["targetId"], "tab_guard", orphan_blank=True)
         log(f"tab_guard: {len(pages)} pages > {TAB_LIMIT}, closed {closed} orphan about:blank")
         return closed
 
@@ -329,13 +338,63 @@ class Daemon:
         умирают вместе с демоном, новый демон заводит новую вкладку, а старая висит до перезапуска
         Chrome (linkedin-services-watch каждые 20 мин → ~72 пустые вкладки в сутки)."""
         for agent, a in list(self.agents.items()):
-            if a.get("own") and await self._is_handoff(a["own"]):
-                log(f"agent {agent[:12]}: daemon exit, handoff tab kept"); continue
-            if a.get("own"):
-                try: await asyncio.wait_for(self.cdp.send_raw("Target.closeTarget", {"targetId": a["own"]}), timeout=3)
-                except Exception: pass
-                log(f"agent {agent[:12]}: daemon exit, tab closed")
+            await self._release_agent(a, f"agent {agent[:12]}: daemon exit")
         self.agents.clear()
+
+    async def _target_info(self, tid):
+        try:
+            r = await asyncio.wait_for(self.cdp.send_raw("Target.getTargetInfo", {"targetId": tid}), timeout=5)
+            return r.get("targetInfo") or {}
+        except Exception:
+            return {}
+
+    async def _is_created(self, tid):
+        """Вкладку создал этот демон: она в self.created, либо это всплывающее окно, открытое из такой вкладки
+        (window.open / target=_blank в своей вкладке агента) — тогда она тоже записывается в self.created."""
+        if not tid: return False
+        if tid in self.created: return True
+        opener = (await self._target_info(tid)).get("openerId")
+        if opener and opener in self.created:
+            self.created[tid] = self.created[opener]
+            return True
+        return False
+
+    async def _close_tab(self, tid, why, sid=None, orphan_blank=False):
+        """Единственное место, где демон закрывает вкладку (см. CLOSE_REFUSED). Своя (self.created) — закрыть.
+        Чужая — не закрывать: отцепить свою сессию sid (если дана) и забыть. orphan_blank — страж вкладок на
+        Chrome робота/Тани: пустая about:blank без подключённых клиентов (сирота умершего демона) закрывается,
+        хотя её создал другой демон; на Chrome владельца исключения нет. Возвращает 1, если вкладка закрыта."""
+        if not tid: return 0
+        if not await self._is_created(tid):
+            ok = False
+            if orphan_blank and not GUARD_CLOSE:
+                info = await self._target_info(tid)
+                ok = bool(info) and info.get("url", "") in ("about:blank", "") and not info.get("attached")
+            if not ok:
+                if sid:
+                    try: await asyncio.wait_for(self.cdp.send_raw("Target.detachFromTarget", {"sessionId": sid}), timeout=5)
+                    except Exception as e: log(f"{why}: detach {sid}: {e}")
+                    self.sess.pop(sid, None)
+                self.touch.pop(tid, None)
+                log(f"{why}: tab {tid} not created by this daemon -> {'detached, ' if sid else ''}left open")
+                return 0
+        try:
+            await asyncio.wait_for(self.cdp.send_raw("Target.closeTarget", {"targetId": tid}), timeout=5)
+        except Exception as e:
+            log(f"{why}: close {tid}: {e}"); return 0
+        self.created.pop(tid, None); self.touch.pop(tid, None)
+        log(f"{why}: tab {tid} closed")
+        return 1
+
+    async def _release_agent(self, a, why):
+        """Агент уходит (простой, выход демона, зависшая вкладка): своя вкладка закрывается, если это не передача
+        владельцу («👉», сайт с его входом); вкладка, на которую агент переключился (switch_tab), — по тому же
+        правилу _close_tab: своя закрывается, чужая только отцепляется."""
+        cur, own = a.get("tid"), a.get("own")
+        for t in dict.fromkeys(x for x in (cur, own) if x):
+            if await self._is_created(t) and await self._is_handoff(t):
+                log(f"{why}: handoff/owner-site tab {t} kept for owner"); continue
+            await self._close_tab(t, why, sid=a.get("sid") if t == cur else None)
 
     async def _target_url(self, tid):
         try:
@@ -386,7 +445,7 @@ class Daemon:
         sid = (await asyncio.wait_for(self.cdp.send_raw("Target.attachToTarget", {"targetId": tid, "flatten": True}), timeout=20))["sessionId"]
         await self._enable(sid)
         a = self.agents[agent] = {"sid": sid, "tid": tid, "own": tid, "last": time.time()}
-        self.touch[tid] = time.time()
+        self.created[tid] = agent; self.touch[tid] = time.time()
         log(f"agent {agent[:12]}: own tab {tid} window={AGENT_WINDOW}")
         return a
 
@@ -411,12 +470,7 @@ class Daemon:
         for agent, a in list(self.agents.items()):
             if now - a["last"] < AGENT_IDLE: continue
             del self.agents[agent]
-            if a.get("own") and await self._is_handoff(a["own"]):
-                log(f"agent {agent[:12]}: idle, handoff/owner-site tab kept for owner"); continue
-            if a.get("own"):
-                try: await self.cdp.send_raw("Target.closeTarget", {"targetId": a["own"]})
-                except Exception: pass
-            log(f"agent {agent[:12]}: idle, tab closed")
+            await self._release_agent(a, f"agent {agent[:12]}: idle")
 
     async def _ads_sweep(self):
         """Закрыть вкладки агентов, простоявшие на Ads Manager дольше ADS_IDLE. См. ADS_IDLE."""
@@ -435,13 +489,8 @@ class Daemon:
             idle = now - self.touch.get(tid, 0)
             if idle < ADS_IDLE: continue
             if t.get("title", "").lstrip().startswith("\U0001F449"): continue  # передача владельцу
-            try:
-                await asyncio.wait_for(self.cdp.send_raw("Target.closeTarget", {"targetId": tid}), timeout=5)
-                closed += 1
-                log(f"ads_sweep: agent {str(cand[tid])[:12]}: tab {tid} on {urllib.parse.urlsplit(t['url']).netloc}"
-                    f"{urllib.parse.urlsplit(t['url']).path} idle {idle:.0f}s > {ADS_IDLE}s, closed")
-            except Exception as e:
-                log(f"ads_sweep: close {tid}: {e}")
+            u = urllib.parse.urlsplit(t["url"])
+            closed += await self._close_tab(tid, f"ads_sweep: agent {str(cand[tid])[:12]}: {u.netloc}{u.path} idle {idle:.0f}s > {ADS_IDLE}s")
             self.touch.pop(tid, None); self.created.pop(tid, None)
         return closed
 
@@ -500,6 +549,13 @@ class Daemon:
         if pw:
             log(f"blocked password-manager ({pw}) {method} from agent {str(agent)[:12]}")
             return {"error": PW_BLOCKED}
+        if GUARD_CLOSE and method in ("Target.closeTarget", "Page.close", "Browser.close"):
+            sid0 = req.get("session_id") or (a["sid"] if a else self.session)
+            tid0 = params.get("targetId") if method == "Target.closeTarget" else (self.sess.get(sid0) or [None])[0] \
+                or (a.get("tid") if a and sid0 == a.get("sid") else None)
+            if method == "Browser.close" or not await self._is_created(tid0):
+                log(f"refused {method} {tid0} from agent {str(agent)[:12]}: not created by this daemon")
+                return {"error": CLOSE_REFUSED}
         # Browser-level Target.* calls must not use a session (stale or otherwise).
         # For everything else, explicit session in req wins; else default.
         browser_level = method.startswith(("Target.", "Browser."))
@@ -518,11 +574,10 @@ class Daemon:
         except asyncio.TimeoutError:
             log(f"timeout {CALL_TIMEOUT:.0f}s: {method} session={sid}")
             if a and sid == a.get("sid"):
-                # Вкладка не отвечает: закрываем её, следующий вызов агента получит свежую.
+                # Вкладка не отвечает: агент забывается, следующий вызов получит свежую свою вкладку. Свою зависшую
+                # закрываем; чужую (switch_tab на вкладку владельца) только отцепляем — см. CLOSE_REFUSED.
                 self.agents.pop(agent, None)
-                for t in {a.get("tid"), a.get("own")} - {None}:
-                    try: await asyncio.wait_for(self.cdp.send_raw("Target.closeTarget", {"targetId": t}), timeout=5)
-                    except Exception: pass
+                await self._release_agent(a, f"agent {str(agent)[:12]}: timeout {method}")
             return {"error": f"CDP {method} timed out after {CALL_TIMEOUT:.0f}s (tab hung?)"}
         except Exception as e:
             msg = str(e)

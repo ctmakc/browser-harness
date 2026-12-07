@@ -294,7 +294,8 @@ def background_tab(url="about:blank"):
     return tid, sid
 
 def close_tab(target_id):
-    """Close a tab by target ID (works for any tab, including background ones)."""
+    """Close a tab by target ID. Своя вкладка (открыта через демон: new_tab/background_tab/своя вкладка агента)
+    закрывается всегда; чужую вкладку на Chrome владельца демон закрыть не даст (06.12) — RuntimeError."""
     cdp("Target.closeTarget", targetId=target_id)
 
 def ensure_real_tab():
@@ -452,7 +453,10 @@ def heal_tab(target_id, url=None, background=True, **create):
     if ctx and ctx in cdp("Target.getBrowserContexts").get("browserContextIds", []):
         params["browserContextId"] = ctx  # контекст по умолчанию в этом списке не значится — его id не передаём
     try: cdp("Target.closeTarget", targetId=target_id)
-    except Exception: pass
+    except Exception as e:
+        # 06.12: чужую вкладку на Chrome владельца демон не закрывает. Вторую рядом не открываем
+        # (вторая web.telegram.org разлогинивает владельца) — пусть решает вызвавший.
+        if "открытые через демон" in str(e): raise RuntimeError(f"heal_tab: {e}") from None
     return cdp("Target.createTarget", **params)["targetId"]
 
 def live_tab(match, timeout=10.0, url=None, **create):
