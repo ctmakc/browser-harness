@@ -4,6 +4,10 @@
 import json, os, time
 URL = os.environ.get("TEST_URL", "http://127.0.0.1:18765/human_page.html")
 t0 = time.time()
+try:  # тестовый хост в список площадок и там, куда окружение не доходит (claw по ssh)
+    import human_guard; human_guard.SITES.add("127.0.0.1")
+except Exception as e:
+    print("human_guard нет:", e)
 open_url(URL, reload=True) if "open_url" in globals() else goto(URL)
 wait_for_load()
 def box(sel):
