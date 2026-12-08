@@ -9,10 +9,13 @@
 Запуск: python3 patch_mcp.py [каталог playwright-mcp]   (по умолчанию ~/.local/share/playwright-mcp)
 Обёртка ~/.local/bin/playwright-mcp-agent зовёт его на каждом старте: после обновления пакета вставка вернётся.
 """
-import shutil, sys
+import os, shutil, sys
 from pathlib import Path
 
-ROOT = Path(sys.argv[1] if len(sys.argv) > 1 else Path.home() / ".local/share/playwright-mcp")
+# 08.12: обёртку запускают учётки Claude со своим HOME (~/.claude1-home …) — Path.home() вёл не туда, инцидент
+# pw-human-patch был ложным. Каталог Playwright MCP один на машину: /home/llm (BH_HOME — для другой машины).
+BASE = Path(os.environ.get("BH_HOME", "/home/llm"))
+ROOT = Path(sys.argv[1] if len(sys.argv) > 1 else BASE / ".local/share/playwright-mcp")
 BUNDLE = ROOT / "node_modules/playwright-core/lib/coreBundle.js"
 JS = ROOT / "pw_human.js"
 MARK = "/*PW_HUMAN_PATCH*/"

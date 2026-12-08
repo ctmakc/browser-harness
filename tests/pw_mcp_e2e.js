@@ -5,7 +5,10 @@
 const { spawn } = require("child_process");
 const URL = process.argv[2] || "http://127.0.0.1:18765/human_page.html";
 const CLI = process.env.PW_MCP_CLI || `${process.env.HOME}/.local/share/playwright-mcp/node_modules/@playwright/mcp/cli.js`;
-const p = spawn("node", [CLI, "--cdp-endpoint", "http://127.0.0.1:9333", "--caps", "vision"], { stdio: ["pipe", "pipe", "inherit"], env: process.env });
+// PW_MCP_WRAPPER=~/.local/bin/playwright-mcp-agent — запуск через боевую обёртку (как у агентов, с их HOME)
+const p = process.env.PW_MCP_WRAPPER
+  ? spawn(process.env.PW_MCP_WRAPPER, ["--caps", "vision"], { stdio: ["pipe", "pipe", "inherit"], env: process.env })
+  : spawn("node", [CLI, "--cdp-endpoint", "http://127.0.0.1:9333", "--caps", "vision"], { stdio: ["pipe", "pipe", "inherit"], env: process.env });
 let buf = "", id = 0; const waiting = new Map();
 p.stdout.on("data", (d) => { if (process.env.DBG) process.stderr.write("<< " + String(d).slice(0, 150) + "\n");
   buf += d; let i;

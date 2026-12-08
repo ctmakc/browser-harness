@@ -14,7 +14,7 @@
 import json, os, re, sys, time
 from pathlib import Path
 
-HOME = Path.home()
+HOME = Path(os.environ.get("BH_HOME", "/home/llm"))   # у учёток Claude HOME свой (~/.claude1-home)
 BUNDLE = HOME / ".local/share/playwright-mcp/node_modules/playwright-core/lib/coreBundle.js"
 SITES = [HOME / "Developer/browser-harness/human_sites.txt", HOME / ".local/share/playwright-mcp/human_sites.txt"]
 LOG = HOME / ".local/state/browser-harness/human.log"

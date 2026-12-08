@@ -22,11 +22,13 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 
+// HOME у учёток Claude свой (~/.claude1-home …) — журнал и список держим в доме /home/llm, один на машину
+const BASE = process.env.BH_HOME || "/home/llm";
 // один список на всё: файл харнесса; копия рядом — запасная (install-human.sh кладёт её туда)
 const SITES_FILE = process.env.PW_HUMAN_SITES ||
-  [path.join(os.homedir(), "Developer/browser-harness/human_sites.txt"), path.join(__dirname, "human_sites.txt")].find((f) => fs.existsSync(f)) ||
+  [path.join(BASE, "Developer/browser-harness/human_sites.txt"), path.join(__dirname, "human_sites.txt")].find((f) => fs.existsSync(f)) ||
   path.join(__dirname, "human_sites.txt");
-const LOG_FILE = path.join(os.homedir(), ".local/state/browser-harness/human.log");
+const LOG_FILE = path.join(BASE, ".local/state/browser-harness/human.log");
 const PASTE_OVER = Number(process.env.PW_PASTE_OVER || 400);
 const OFF = /^(off|0|no)$/i.test(process.env.PW_HUMAN || "");
 const NAME = process.env.PW_HUMAN_NAME || "pw9333";

@@ -31,7 +31,7 @@ from pathlib import Path
 
 _DIR = Path(__file__).parent
 _SITES_FILE = _DIR / "human_sites.txt"
-_LOG_FILE = Path.home() / ".local/state/browser-harness/human.log"
+_LOG_FILE = Path(os.environ.get("BH_HOME", str(Path.home()))) / ".local/state/browser-harness/human.log"
 _PASTE_OVER = int(os.environ.get("BH_PASTE_OVER", "400"))
 
 _depth = 0            # >0 — идёт человеческое действие human.py: его собственные CDP-вызовы не трогаем
