@@ -68,7 +68,7 @@ wait(3); human_pause()                      # ожидание с шевелен
 human_fidget(5, why="жду ответ")            # то же явно: подёргивания, наведение на соседние ссылки, прокрутка туда-обратно
 ```
 
-`js("….click()")` и `js("…dispatchEvent(new MouseEvent('click'))")` на площадках с аккаунтами тоже приходят на страницу как клик курсором по тому же элементу (скрытая ссылка скачивания — обычным JS-кликом с записью в журнал). Прямые `cdp("Input.dispatchMouseEvent", …mousePressed)` и `cdp("Input.insertText", …)` там же сначала доводят курсор и набирают по буквам.
+`js("….click()")` и `js("…dispatchEvent(new MouseEvent('click'))")` на площадках с аккаунтами тоже приходят на страницу как клик курсором по тому же элементу (скрытая ссылка скачивания — обычным JS-кликом с записью в журнал). Курсорные клики выполняются после того, как выражение `js(...)` отработало: цепочку «кликнул → меню открылось → кликнул пункт» пиши отдельными вызовами (`human_click(...)`, затем `human_click_text(...)`), так каждый следующий элемент уже будет на экране. Прямые `cdp("Input.dispatchMouseEvent", …mousePressed)` и `cdp("Input.insertText", …)` там же сначала доводят курсор и набирают по буквам.
 
 **Площадки с аккаунтами** — `human_sites.txt` (Facebook и Marketplace, Messenger, Instagram, Threads, LinkedIn, YouTube, TikTok, Kijiji, Google, X, Reddit, Pinterest, Quora, Medium, Craigslist, Nextdoor, WhatsApp, Telegram Web, Upwork, Fiverr, Bark, Indeed). Один список на харнесс, claw и Playwright; новая площадка — строкой туда и `./install-human.sh`.
 
