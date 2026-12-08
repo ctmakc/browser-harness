@@ -313,7 +313,8 @@ def human_click(target, pause=(0.4, 2.0), why="", clicks=1):
         x, y = _pick_point(b)
         label = why or target[:60]
     if random.random() < 0.15:
-        human_idle(force=True)
+        # по координатам — только лишнее движение: прокрутка сдвинула бы страницу под заданной точкой (08.12)
+        human_idle(force=True, move_only=isinstance(target, (tuple, list)))
     human_move(x, y, why=label)
     _sleep(random.uniform(*pause), "перед кликом")
     for i in range(clicks):
@@ -353,19 +354,22 @@ def human_scroll(dy, quiet=False):
         hlog(f"прокрутка {dy:+.0f}")
 
 
-def human_idle(force=False, p=0.3):
-    """С вероятностью p (или всегда при force) — лишнее движение курсора или маленькая прокрутка."""
+def human_idle(force=False, p=0.3, move_only=False):
+    """С вероятностью p (или всегда при force) — лишнее движение курсора или маленькая прокрутка
+    (туда и обратно на то же место; move_only — только движение)."""
     if not force and random.random() > p:
         return
     w, h = _viewport()
-    if random.random() < 0.7:
+    if move_only or random.random() < 0.7:
         human_move(random.uniform(w * 0.15, w * 0.85), random.uniform(h * 0.15, h * 0.85), why="просто так")
         _sleep(random.uniform(0.2, 0.9))
     else:
-        d = random.uniform(60, 220) * random.choice((-1, 1))
+        y0 = _h.js("scrollY") or 0
+        d = random.uniform(60, 220) * (1 if y0 < 250 else random.choice((-1, 1)))
         human_scroll(d)
-        if random.random() < 0.6:
-            human_scroll(-d * random.uniform(0.8, 1.1))
+        back = (_h.js("scrollY") or 0) - y0      # сколько реально сдвинулось (у верха страницы вверх не едет)
+        if abs(back) > 1:
+            human_scroll(-back)
 
 
 def human_wait_page(lo=1.5, hi=4.0, timeout=20):

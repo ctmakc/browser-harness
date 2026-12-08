@@ -711,3 +711,14 @@ try:
     from human import *  # noqa: F401,F403
 except Exception as _e_h:  # помощник не должен ронять харнесс
     print("helpers: human.py не загрузился:", _e_h)
+
+# --- человеческий ввод по умолчанию (08.12.2026, «иногда … просто всё по старинке, клики по точкам … нам
+# подсносят мои профили»). click/type_text/press_key/scroll идут через human.py; на площадках из
+# human_sites.txt сырой клик, insertText и js(".click()") тоже переводятся в человеческие, синтетические
+# MouseEvent отбиваются. Сырой ввод — только `with raw_input("причина"):` (пишется в журнал human.log).
+try:
+    import human as _human_mod, human_guard as _human_guard
+    _human_guard.install(_sys_h.modules[__name__], _human_mod)
+    from human_guard import raw_input, RawInputBlocked  # noqa: F401
+except Exception as _e_g:
+    print("helpers: human_guard не подключился:", _e_g)

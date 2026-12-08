@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><title>human-test</title>
+<style>body{font:16px sans-serif;margin:40px;height:2200px}button{padding:14px 28px;margin:30px}input{font-size:18px;padding:8px;width:360px}
+#far{position:absolute;top:1500px;left:300px}</style></head>
+<body>
+<h1>Проверка человеческого ввода</h1>
+<button id="b1">Первая кнопка</button><button id="b2">Вторая кнопка</button>
+<p><input id="name" placeholder="имя"></p>
+<p><textarea id="msg" rows="4" cols="50"></textarea></p>
+<button id="far">Далёкая кнопка</button>
+<script>
+const S={mm:0,mmT:0,mmU:0,ev:0,untrusted:0,clicks:[],keys:[],untrustedTypes:{}};
+const types=['mousemove','mousedown','mouseup','click','pointerdown','pointerup','keydown','keyup','input','wheel','pointermove'];
+for(const t of types)addEventListener(t,e=>{S.ev++;if(!e.isTrusted){S.untrusted++;S.untrustedTypes[t]=(S.untrustedTypes[t]||0)+1}
+ if(t==='mousemove'){S.mm++;e.isTrusted?S.mmT++:S.mmU++}
+ if(t==='click')S.clicks.push({id:e.target.id||e.target.tagName,trusted:e.isTrusted,t:Date.now()});
+ if(t==='keydown'&&e.key.length===1)S.keys.push(Date.now());},{capture:true,passive:true});
+window.__stats=()=>{const iv=[];for(let i=1;i<S.keys.length;i++)iv.push(S.keys[i]-S.keys[i-1]);
+ const s=[...iv].sort((a,b)=>a-b);const q=p=>s.length?s[Math.floor(p*(s.length-1))]:0;
+ const mean=iv.length?iv.reduce((a,b)=>a+b,0)/iv.length:0;const sd=iv.length?Math.sqrt(iv.reduce((a,b)=>a+(b-mean)**2,0)/iv.length):0;
+ return {mousemove:S.mm,mousemove_trusted:S.mmT,events:S.ev,untrusted:S.untrusted,untrusted_types:S.untrustedTypes,
+  clicks:S.clicks.map(c=>c.id+(c.trusted?'':'(JS)')),keys:S.keys.length,key_ms_min:q(0),key_ms_median:q(.5),key_ms_max:q(1),
+  key_ms_sd:Math.round(sd),name:document.getElementById('name').value,msg:document.getElementById('msg').value.length}};
+</script></body></html>

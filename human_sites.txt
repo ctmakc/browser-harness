@@ -1,0 +1,33 @@
+# Площадки с аккаунтами: здесь любой клик и ввод идёт только по-человечески (закон владельца 08.12.2026:
+# «нам подсносят мои профили»). Один список на всё: browser-harness (human_guard.py), tanya-harness и
+# brand-harness на claw (копия файла), Playwright MCP :9333 (pw_human.js читает этот же файл).
+# Домен совпадает сам и со всеми поддоменами (facebook.com → m.facebook.com, business.facebook.com).
+# Новая площадка — строкой сюда, затем `./install-human.sh` (раскладывает копии на claw и в Playwright).
+facebook.com
+messenger.com
+fb.com
+instagram.com
+threads.net
+threads.com
+linkedin.com
+youtube.com
+studio.youtube.com
+tiktok.com
+kijiji.ca
+google.com
+accounts.google.com
+x.com
+twitter.com
+reddit.com
+pinterest.com
+pinterest.ca
+quora.com
+medium.com
+craigslist.org
+nextdoor.com
+whatsapp.com
+web.telegram.org
+upwork.com
+fiverr.com
+bark.com
+indeed.com

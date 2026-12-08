@@ -49,6 +49,20 @@ Available interaction skills:
 Available domain skills:
 - `tiktok/upload.md`
 
+## Человеческий ввод по умолчанию (закон владельца 08.12.2026)
+
+Владелец: «иногда он включается и работает нормально, а иногда просто всё по старинке, клики по точкам … нам подсносят мои профили». С 08.12 обойти человеческий ввод обычными функциями нельзя — helpers подключает сторож `human_guard.py`:
+
+- **Везде:** `click(x, y)` → курсор по кривой к точке, пауза 0,4–2 с, кнопка зажата 60–170 мс; `type_text(t)` → набор по буквам с живыми интервалами (длиннее 400 символов — пауза и вставка целиком, как из буфера, `BH_PASTE_OVER`); `press_key` — пауза перед клавишей; `scroll(x, y, dy)` — курсор к точке и колесо рывками.
+- **На площадках из `human_sites.txt`** (Facebook и Marketplace, Messenger, Instagram, Threads, LinkedIn, YouTube, TikTok, Kijiji, Google, X, Reddit, Pinterest, Quora, Medium, Craigslist, WhatsApp, Telegram Web, Upwork, Fiverr, Indeed — один список на харнесс, claw и Playwright) ловится и сырой ввод мимо функций: `cdp("Input.dispatchMouseEvent", type="mousePressed")` — перед нажатием курсор доводится к точке и пауза; `cdp("Input.insertText")` — набор по буквам; `js("….click()")` — каждый кликнутый элемент прокликивается курсором (`human_click`), невидимый (скрытая ссылка скачивания) — JS-кликом с записью; `js("…dispatchEvent(new MouseEvent('click'…")` — отбивается `RawInputBlocked`; `dispatch_key` — клик в поле и настоящая клавиша.
+- **Сырой ввод там — только с флагом и причиной:** `with raw_input("почему нельзя по-человечески"):` (или `BH_RAW_INPUT="…"`). Каждый случай — строка в журнале.
+- **Журнал** `~/.local/state/browser-harness/human.log`: время, агент, профиль, сайт, что сделано (`raw-click→human`, `insertText→human`, `js-click→human`, `BLOCK …`, `raw-…`). Шаги курсора — строки `human ЧЧ:ММ:СС` в выводе.
+- `human_*` из `human.py` остаются для точной работы: `human_click("css")`, `human_click_text("Save")`, `human_fill("#title", "Текст")`, `human_wait_page()`, `human_scroll(400)`, `human_idle()`.
+- Новая площадка — строкой в `human_sites.txt`, затем `./install-human.sh` (копии на claw для tanya-harness/brand-harness и в Playwright MCP).
+- **Playwright MCP :9333** (`mcp__playwright__*`) — то же поведение вшито в сам MCP (`playwright/pw_human.js`, вставка `patch_mcp.py`, обёртка `playwright-mcp-agent` ставит её на каждом старте): `browser_click`, `browser_type`, `browser_fill_form`, `browser_hover`, `browser_mouse_click_xy`, а в `browser_run_code_unsafe` — `locator.click()`, `page.fill()`, `page.mouse.click()` идут курсором и по буквам. JS-клик в `browser_evaluate`/`page.evaluate` на площадке из списка отбивается. Сырой ввод: `await human.raw('причина', async () => …)` в `browser_run_code_unsafe`, в evaluate — маркер `/*raw-ok: причина*/`. Там же есть `human.scroll(dy)`, `human.move(x, y)`, `human.pause()`.
+- **Проверка:** `tests/human_page.html` + `tests/human_e2e.py` (харнесс и tanya-harness), `tests/pw_mcp_e2e.js` (Playwright). Норма: mousemove > 50, недоверенных событий 0, интервалы между буквами разные (≈80–900 мс). Тестовый хост добавляется `BH_HUMAN_TEST_HOSTS=127.0.0.1` / `PW_HUMAN_TEST_HOSTS=127.0.0.1`.
+- Капчи этим не обходим: галочка/Turnstile — один обычный клик, остальное — по `captcha-path-order-1117.md`.
+
 ## Tool call shape
 
 ```bash
