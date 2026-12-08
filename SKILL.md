@@ -49,19 +49,47 @@ Available interaction skills:
 Available domain skills:
 - `tiktok/upload.md`
 
-## Человеческий ввод по умолчанию (закон владельца 08.12.2026)
+## Человеческий ввод по умолчанию (законы владельца 08.12.2026)
 
-Владелец: «иногда он включается и работает нормально, а иногда просто всё по старинке, клики по точкам … нам подсносят мои профили». С 08.12 обойти человеческий ввод обычными функциями нельзя — helpers подключает сторож `human_guard.py`:
+Владелец: «иногда он включается и работает нормально, а иногда просто всё по старинке, клики по точкам … нам подсносят мои профили» и «если он ждёт какой-то загрузки, то он может мышкой пошарудить немножко от нетерпения … мы стараемся работать не через запреты, а через инструкции». Поэтому весь ввод в браузере уже человеческий сам по себе — пиши скрипт обычными функциями, helpers сделает остальное (`human.py` + `human_guard.py`).
 
-- **Везде:** `click(x, y)` → курсор по кривой к точке, пауза 0,4–2 с, кнопка зажата 60–170 мс; `type_text(t)` → набор по буквам с живыми интервалами (длиннее 400 символов — пауза и вставка целиком, как из буфера, `BH_PASTE_OVER`); `press_key` — пауза перед клавишей; `scroll(x, y, dy)` — курсор к точке и колесо рывками.
-- **На площадках из `human_sites.txt`** (Facebook и Marketplace, Messenger, Instagram, Threads, LinkedIn, YouTube, TikTok, Kijiji, Google, X, Reddit, Pinterest, Quora, Medium, Craigslist, WhatsApp, Telegram Web, Upwork, Fiverr, Indeed — один список на харнесс, claw и Playwright) ловится и сырой ввод мимо функций: `cdp("Input.dispatchMouseEvent", type="mousePressed")` — перед нажатием курсор доводится к точке и пауза; `cdp("Input.insertText")` — набор по буквам; `js("….click()")` — каждый кликнутый элемент прокликивается курсором (`human_click`), невидимый (скрытая ссылка скачивания) — JS-кликом с записью; `js("…dispatchEvent(new MouseEvent('click'…")` — отбивается `RawInputBlocked`; `dispatch_key` — клик в поле и настоящая клавиша.
-- **Сырой ввод там — только с флагом и причиной:** `with raw_input("почему нельзя по-человечески"):` (или `BH_RAW_INPUT="…"`). Каждый случай — строка в журнале.
-- **Журнал** `~/.local/state/browser-harness/human.log`: время, агент, профиль, сайт, что сделано (`raw-click→human`, `insertText→human`, `js-click→human`, `BLOCK …`, `raw-…`). Шаги курсора — строки `human ЧЧ:ММ:СС` в выводе.
-- `human_*` из `human.py` остаются для точной работы: `human_click("css")`, `human_click_text("Save")`, `human_fill("#title", "Текст")`, `human_wait_page()`, `human_scroll(400)`, `human_idle()`.
-- Новая площадка — строкой в `human_sites.txt`, затем `./install-human.sh` (копии на claw для tanya-harness/brand-harness и в Playwright MCP).
-- **Playwright MCP :9333** (`mcp__playwright__*`) — то же поведение вшито в сам MCP (`playwright/pw_human.js`, вставка `patch_mcp.py`, обёртка `playwright-mcp-agent` ставит её на каждом старте): `browser_click`, `browser_type`, `browser_fill_form`, `browser_hover`, `browser_mouse_click_xy`, а в `browser_run_code_unsafe` — `locator.click()`, `page.fill()`, `page.mouse.click()` идут курсором и по буквам. JS-клик в `browser_evaluate`/`page.evaluate` на площадке из списка отбивается. Процессы MCP, запущенные до вставки, ловит хук Claude Code `playwright/pw_human_hook.py` (PreToolUse на `mcp__playwright__*`): старый процесс + площадка из списка → отказ с подсказкой. Сырой ввод: `await human.raw('причина', async () => …)` в `browser_run_code_unsafe`, в evaluate — маркер `/*raw-ok: причина*/`. Там же есть `human.scroll(dy)`, `human.move(x, y)`, `human.pause()`.
-- **Проверка:** `tests/human_page.html` + `tests/human_e2e.py` (харнесс и tanya-harness), `tests/pw_mcp_e2e.js` (Playwright). Норма: mousemove > 50, недоверенных событий 0, интервалы между буквами разные (≈80–900 мс). Тестовый хост добавляется `BH_HUMAN_TEST_HOSTS=127.0.0.1` / `PW_HUMAN_TEST_HOSTS=127.0.0.1`.
-- Капчи этим не обходим: галочка/Turnstile — один обычный клик, остальное — по `captcha-path-order-1117.md`.
+**Как кликать и печатать.** Обычные функции работают как человек:
+
+```python
+open_url(url); human_wait_page()            # пока грузится — мышь шевелится; потом 1,5–4 с «осмотреться»
+click(x, y)                                 # курсор по кривой к точке, пауза 0,4–2 с, кнопка зажата 60–170 мс
+human_click("#next")                        # то же по CSS-селектору (сам докрутит колесом до элемента)
+human_click_text("Опубликовать")            # по видимому тексту кнопки или пункта
+human_fill("#title", "Текст")               # клик в поле, выделить, стереть, набрать по буквам
+type_text("ещё текст")                      # набор по буквам; длиннее 400 символов — пауза и вставка целиком
+press_key("Enter")                          # с короткой паузой перед клавишей
+scroll(600, 400, dy=500)                    # курсор к месту и колесо рывками
+wait(3); human_pause()                      # ожидание с шевелением мыши, курсор потом на прежнем месте
+human_fidget(5, why="жду ответ")            # то же явно: подёргивания, наведение на соседние ссылки, прокрутка туда-обратно
+```
+
+`js("….click()")` и `js("…dispatchEvent(new MouseEvent('click'))")` на площадках с аккаунтами тоже приходят на страницу как клик курсором по тому же элементу (скрытая ссылка скачивания — обычным JS-кликом с записью в журнал). Прямые `cdp("Input.dispatchMouseEvent", …mousePressed)` и `cdp("Input.insertText", …)` там же сначала доводят курсор и набирают по буквам.
+
+**Площадки с аккаунтами** — `human_sites.txt` (Facebook и Marketplace, Messenger, Instagram, Threads, LinkedIn, YouTube, TikTok, Kijiji, Google, X, Reddit, Pinterest, Quora, Medium, Craigslist, Nextdoor, WhatsApp, Telegram Web, Upwork, Fiverr, Bark, Indeed). Один список на харнесс, claw и Playwright; новая площадка — строкой туда и `./install-human.sh`.
+
+**Когда нужен именно сырой ввод** (поле, которое реагирует только на прямой ввод, отладка): оберни это место и назови причину — она уйдёт в журнал:
+
+```python
+with raw_input("редактор не принимает посимвольный ввод"):
+    cdp("Input.insertText", text=long_markdown)
+```
+
+**Как ждать.** `wait()`, `human_pause()`, `wait_for_load()` и `human_wait_page()` сами шевелят мышью, пока ждут: мелкие подёргивания, курсор на соседние ссылки и кнопки без клика, изредка прокрутка чуть вниз и назад. К концу паузы курсор возвращается на прежнюю точку, так что «подвёл → подождал → нажал» попадает куда нужно. В фоновой вкладке мышь не доходит — там просто пауза.
+
+**Журнал** `~/.local/state/browser-harness/human.log`: время, агент, профиль, сайт, что сделано (`raw-click→human`, `insertText→human`, `js-click→human`, `fidget`, `raw-…` с причиной). Шаги курсора — строки `human ЧЧ:ММ:СС` в выводе скрипта.
+
+**Playwright MCP :9333** (`mcp__playwright__*`) ведёт себя так же — человеческий ввод вшит в сам MCP (`playwright/pw_human.js`, вставка `patch_mcp.py`, обёртка `playwright-mcp-agent` ставит её на каждом старте):
+- `browser_click`, `browser_type`, `browser_fill_form`, `browser_hover`, `browser_mouse_click_xy` идут курсором и по буквам; `browser_navigate` и `browser_wait_for` ждут с шевелением мыши;
+- в `browser_run_code_unsafe` так же работают `locator.click()`, `page.fill()`, `page.mouse.click()`, `page.waitForTimeout()`; там же объект `human`: `await human.wait(3)`, `await human.scroll(400)`, `await human.move(x, y)`, сырой ввод — `await human.raw('причина', async () => …)`;
+- JS-клик в `browser_evaluate` на площадке с аккаунтом приходит на страницу кликом курсора.
+- Если процесс MCP сессии запущен до 08.12 17:05, хук `playwright/pw_human_hook.py` подскажет готовый человеческий клик для `browser_run_code_unsafe`.
+
+**Проверка:** `tests/human_page.html` + `tests/human_e2e.py` (харнесс, tanya-harness), `tests/pw_mcp_e2e.js` (Playwright). Норма: mousemove > 50, недоверенных событий 0, интервалы между буквами разные, во время `wait(4)` мышь шевелится. Капчи этим не проходим: галочка или Turnstile — один обычный клик, остальное — по `captcha-path-order-1117.md`.
 
 ## Tool call shape
 

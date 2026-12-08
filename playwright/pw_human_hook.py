@@ -5,8 +5,10 @@
 по старинке. Этот PreToolUse-хук на mcp__playwright__* вводе:
   - находит процесс Playwright MCP своей сессии (ребёнок того же Claude Code) и сравнивает время его старта
     со временем вставки (coreBundle.js);
-  - старый процесс + страница на площадке из human_sites.txt → отказ с подсказкой (новая сессия / tanya-harness);
-  - всё остальное пропускает (в новом процессе клики и так идут курсором, JS-клики отбивает pw_human.js).
+  - старый процесс + страница на площадке из human_sites.txt → вызов проходит, а агент получает инструкцию
+    с готовым человеческим кликом и вводом для browser_run_code_unsafe (владелец 08.12: «мы стараемся работать
+    не через запреты, а через инструкции»);
+  - всё остальное пропускает молча (в новом процессе клики и так идут курсором).
 Журнал — ~/.local/state/browser-harness/human.log. Любая ошибка хука = пропуск (не ломать работу).
 """
 import json, os, re, sys, time
@@ -106,8 +108,9 @@ def main():
     if not INPUT_TOOLS.match(tool):
         return 0
     try:
-        # вставки нет вовсе (пакет обновили, обёртка ещё не перезапускалась) — все процессы считаются старыми
-        patched_at = BUNDLE.stat().st_mtime if b"PW_HUMAN_PATCH" in BUNDLE.read_bytes() else float("inf")
+        # время первой вставки — когда снят бэкап чистого coreBundle; вставки нет вовсе — все процессы старые
+        bak = BUNDLE.with_name(BUNDLE.name + ".bak-1208-human")
+        patched_at = bak.stat().st_ctime if (bak.exists() and b"PW_HUMAN_PATCH" in BUNDLE.read_bytes()) else float("inf")
     except Exception:
         return 0
     procs = mcp_procs_of_session()
@@ -117,13 +120,20 @@ def main():
     host = current_host(data.get("transcript_path", ""))
     if not guarded(host, sites()):
         return 0
-    log(host, "BLOCK old-mcp", tool)
-    reason = (f"{host}: Playwright MCP этой сессии запущен до 08.12 (до человеческого ввода) и кликает по точкам — "
-              "на площадке с аккаунтом так нельзя (закон владельца 08.12). Продолжай в новой сессии Claude Code "
-              "(её Playwright уже ходит курсором и печатает по буквам) или через tanya-harness, где click/type_text "
-              "сами идут по-человечески.")
-    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
-                                             "permissionDecisionReason": reason}}, ensure_ascii=False))
+    log(host, "hint old-mcp", tool)
+    hint = (f"{host} — площадка с аккаунтом, а Playwright MCP этой сессии запущен до 08.12 17:05 и кликает по точке. "
+            "Кликни и напечатай по-человечески через browser_run_code_unsafe, например:\n"
+            "async (page) => {\n"
+            "  const el = page.getByRole('button', { name: 'Далее' });            // нужный элемент\n"
+            "  const b = await el.boundingBox(); const x = b.x + b.width * (0.3 + Math.random() * 0.4), y = b.y + b.height * (0.35 + Math.random() * 0.3);\n"
+            "  await page.mouse.move(x - 120 - Math.random() * 200, y + 60 - Math.random() * 120, { steps: 8 });\n"
+            "  await page.mouse.move(x, y, { steps: 25 + Math.floor(Math.random() * 15) });   // путь к кнопке\n"
+            "  await page.waitForTimeout(400 + Math.random() * 1500);              // подумать перед кликом\n"
+            "  await page.mouse.down(); await page.waitForTimeout(60 + Math.random() * 110); await page.mouse.up();\n"
+            "  // ввод: await page.keyboard.type('текст', { delay: 120 + Math.random() * 80 });\n"
+            "}\n"
+            "Либо продолжай в новой сессии (там browser_click сам идёт курсором) или в tanya-harness (click/type_text там человеческие).")
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": hint}}, ensure_ascii=False))
     return 0
 
 

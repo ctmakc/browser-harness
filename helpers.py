@@ -714,8 +714,8 @@ except Exception as _e_h:  # помощник не должен ронять х�
 
 # --- человеческий ввод по умолчанию (08.12.2026, «иногда … просто всё по старинке, клики по точкам … нам
 # подсносят мои профили»). click/type_text/press_key/scroll идут через human.py; на площадках из
-# human_sites.txt сырой клик, insertText и js(".click()") тоже переводятся в человеческие, синтетические
-# MouseEvent отбиваются. Сырой ввод — только `with raw_input("причина"):` (пишется в журнал human.log).
+# human_sites.txt сырой клик, insertText, js(".click()") и синтетический MouseEvent тоже приходят на страницу
+# курсором; wait/human_pause/wait_for_load шевелят мышью. Сырой ввод — `with raw_input("причина"):` (журнал human.log).
 try:
     import human as _human_mod, human_guard as _human_guard
     _human_guard.install(_sys_h.modules[__name__], _human_mod)

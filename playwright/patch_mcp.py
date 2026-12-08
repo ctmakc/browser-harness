@@ -3,7 +3,8 @@
 
 Две вставки в playwright-core/lib/coreBundle.js:
   1) конструктор вкладки MCP (Tab) зовёт pw_human.install(page) — подмена click/fill/type/mouse на весь процесс;
-  2) browser_run_code_unsafe получает объект `human` (human.scroll, human.raw('причина', fn) …).
+  2) browser_run_code_unsafe получает объект `human` (human.scroll, human.wait, human.raw('причина', fn) …);
+  3) browser_wait_for {time} ждёт с шевелением мыши (waitAlive).
 Повторный запуск ничего не меняет (метка PW_HUMAN_PATCH). Перед первой правкой — бэкап coreBundle.js.bak-1208-human.
 Запуск: python3 patch_mcp.py [каталог playwright-mcp]   (по умолчанию ~/.local/share/playwright-mcp)
 Обёртка ~/.local/bin/playwright-mcp-agent зовёт его на каждом старте: после обновления пакета вставка вернётся.
@@ -25,22 +26,41 @@ RUN_NEW = ("        const context = {\n          page: tab2.page,\n"
            "          __end__\n        };\n")
 
 
+WAIT_OLD = "          await new Promise((f) => setTimeout(f, Math.min(3e4, params2.time * 1e3)));\n"
+WAIT_MARK = "/*PW_HUMAN_WAIT2*/"   # WAIT2: обработчик получает context, вкладка — context.currentTab()
+WAIT_NEW = (f"          {WAIT_MARK}await (async () => {{ try {{ return await require({str(JS)!r}).waitAlive(context.currentTab().page, Math.min(3e4, params2.time * 1e3)); }} "
+            "catch (e) { return new Promise((f) => setTimeout(f, Math.min(3e4, params2.time * 1e3))); } })();\n")
+
+
 def main():
     s = BUNDLE.read_text()
-    if MARK in s:
+    todo = []
+    if MARK not in s:
+        if TAB_OLD not in s or RUN_OLD not in s:
+            print("pw_human: не нашёл места вставки — версия Playwright MCP сменилась, нужен разбор", file=sys.stderr)
+            return 3
+        todo += [(TAB_OLD, TAB_NEW), (RUN_OLD, RUN_NEW)]
+    old1 = s[s.find("/*PW_HUMAN_WAIT*/") - 10:].split("\n", 1)[0] if "/*PW_HUMAN_WAIT*/" in s else ""
+    if old1:                    # первая версия вставки 08.12 (tab2 вне области видимости) — вернуть исходную строку
+        line = next(l for l in s.split("\n") if "/*PW_HUMAN_WAIT*/" in l)
+        s = s.replace(line + "\n", WAIT_OLD, 1)
+    if WAIT_MARK not in s:      # browser_wait_for {time}: ждать с шевелением мыши (08.12, второе слово владельца)
+        if WAIT_OLD in s:
+            todo.append((WAIT_OLD, WAIT_NEW))
+        else:
+            print("pw_human: browser_wait_for не нашёл — ожидание по времени останется без шевеления", file=sys.stderr)
+    if not todo:
         print("pw_human: вставка уже стоит")
         return 0
-    if TAB_OLD not in s or RUN_OLD not in s:
-        print("pw_human: не нашёл места вставки — версия Playwright MCP сменилась, нужен разбор", file=sys.stderr)
-        return 3
     bak = BUNDLE.with_name(BUNDLE.name + ".bak-1208-human")
     if not bak.exists():
         shutil.copy2(BUNDLE, bak)
-    s = s.replace(TAB_OLD, TAB_NEW, 1).replace(RUN_OLD, RUN_NEW, 1)
+    for old, new in todo:
+        s = s.replace(old, new, 1)
     tmp = BUNDLE.with_suffix(".js.tmp")
     tmp.write_text(s)
     tmp.replace(BUNDLE)
-    print(f"pw_human: вставка сделана, бэкап {bak}")
+    print(f"pw_human: вставок {len(todo)}, бэкап {bak}")
     return 0
 
 

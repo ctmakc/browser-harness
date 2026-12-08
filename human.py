@@ -231,7 +231,7 @@ def _emit(x, y):
     _pos = [x, y]
 
 
-def human_move(x, y, why=""):
+def human_move(x, y, why="", quiet=False):
     """Курсор от последней позиции к (x, y) по кривой, с переменной скоростью и иногда перелётом."""
     c = _os_cursor()
     x0, y0 = _load_pos()
@@ -258,7 +258,7 @@ def human_move(x, y, why=""):
         for px, py in _bezier((tx, ty), (x, y), random.randint(6, 12)):
             _emit(px, py); time.sleep(random.uniform(0.012, 0.03))
     _save_pos()
-    hlog(f"курсор {x0:.0f},{y0:.0f} → {x:.0f},{y:.0f} за {time.time() - t0:.2f} с"
+    if not quiet: hlog(f"курсор {x0:.0f},{y0:.0f} → {x:.0f},{y:.0f} за {time.time() - t0:.2f} с"
          + (" с перелётом" if overshoot else "") + (f" ({why})" if why else ""))
 
 
@@ -354,30 +354,85 @@ def human_scroll(dy, quiet=False):
         hlog(f"прокрутка {dy:+.0f}")
 
 
+def human_wait_page(lo=1.5, hi=4.0, timeout=20):
+    """После перехода: пока грузится — мышь шевелится «от нетерпения»; потом 1,5–4 с «осмотреться»
+    (курсор по соседним ссылкам и кнопкам, иногда чуть прокрутить и вернуть)."""
+    t0 = time.time()
+    _h.wait_for_load(timeout)      # в helpers ожидание загрузки само зовёт human_fidget
+    hlog(f"страница загрузилась за {time.time() - t0:.1f} с, осматриваюсь")
+    human_fidget(random.uniform(lo, hi))
+
+
+# ---------------- ожидание «от нетерпения» (владелец 08.12: «если он ждёт какой-то загрузки, то он может
+# мышкой пошарудить немножко от нетерпения») ----------------
+_NEAR_JS = """(()=>{const [px,py]=%s;const out=[];for(const e of document.querySelectorAll('a[href],button,[role=button],[role=tab],[role=link]')){
+if(e.closest('[aria-haspopup],[role=menu]'))continue;const r=e.getBoundingClientRect();if(r.width<8||r.height<8||r.bottom<40||r.top>innerHeight-40||r.right<0||r.left>innerWidth)continue;
+const cx=r.left+r.width/2,cy=r.top+r.height/2,d=Math.hypot(cx-px,cy-py);if(d>40&&d<380)out.push([r.left,r.top,r.width,r.height,d]);if(out.length>40)break}
+return out})()"""
+
+
+def _visible():
+    try:
+        return _h.js("document.visibilityState") == "visible"
+    except Exception:
+        return False
+
+
+def human_fidget(seconds, why="ожидание"):
+    """Ждать `seconds`, как ждёт человек: мелкие подёргивания мыши, курсор на соседние ссылки и кнопки
+    (наведение без клика), изредка прокрутка чуть вниз и назад, иногда просто замереть.
+    Фоновую вкладку не трогает: там мышь не доходит — просто пауза."""
+    end = time.time() + max(0.0, seconds)
+    if seconds < 0.5 or not _visible():
+        time.sleep(max(0.0, end - time.time())); return 0
+    n = 0
+    try:
+        w, h = _viewport()
+        start = list(_load_pos())
+        while time.time() < end - 0.9:
+            r = random.random()
+            x, y = _load_pos()
+            if r < 0.45:          # подёргивание на 5–40 px
+                ang = random.uniform(0, 2 * math.pi); d = random.uniform(5, 40)
+                human_move(min(w - 5, max(5, x + math.cos(ang) * d)), min(h - 5, max(5, y + math.sin(ang) * d)), quiet=True)
+                n += 1
+            elif r < 0.7:         # курсор на соседнюю ссылку/кнопку, без клика
+                near = _h.js(_NEAR_JS % json.dumps([x, y])) or []
+                if near:
+                    b = random.choice(near)
+                    human_move(*_pick_point({"x": b[0], "y": b[1], "w": b[2], "h": b[3]}), quiet=True); n += 1
+            elif r < 0.8 and time.time() < end - 2:   # чуть прокрутить и вернуть
+                y0 = _h.js("scrollY") or 0
+                d = random.uniform(40, 140) * (1 if y0 < 150 else random.choice((-1, 1)))
+                human_scroll(d, quiet=True)
+                back = (_h.js("scrollY") or 0) - y0
+                if abs(back) > 1:
+                    time.sleep(random.uniform(0.3, 0.9)); human_scroll(-back, quiet=True)
+                n += 1
+            time.sleep(max(0.0, min(end - time.time(), random.uniform(0.3, 1.4))))
+        # курсор вернуть туда, где он был: после паузы скрипт часто жмёт в ту же точку
+        x1, y1 = _load_pos()
+        if n and start and math.hypot(x1 - start[0], y1 - start[1]) > 2:
+            human_move(start[0], start[1], quiet=True)
+    except Exception as e:           # страница ушла на загрузку посреди движения — просто доживаем паузу
+        hlog("шевеление прервано:", str(e)[:80])
+    time.sleep(max(0.0, end - time.time()))
+    if n:
+        hlog(f"{why} {seconds:.1f} с: мышь шевелилась {n} раз")
+    return n
+
+
 def human_idle(force=False, p=0.3, move_only=False):
-    """С вероятностью p (или всегда при force) — лишнее движение курсора или маленькая прокрутка
-    (туда и обратно на то же место; move_only — только движение)."""
+    """С вероятностью p (или всегда при force) — короткое шевеление: курсор по соседним элементам,
+    подёргивание или прокрутка туда-обратно (move_only — без прокрутки)."""
     if not force and random.random() > p:
         return
-    w, h = _viewport()
-    if move_only or random.random() < 0.7:
+    if move_only:
+        w, h = _viewport()
         human_move(random.uniform(w * 0.15, w * 0.85), random.uniform(h * 0.15, h * 0.85), why="просто так")
         _sleep(random.uniform(0.2, 0.9))
-    else:
-        y0 = _h.js("scrollY") or 0
-        d = random.uniform(60, 220) * (1 if y0 < 250 else random.choice((-1, 1)))
-        human_scroll(d)
-        back = (_h.js("scrollY") or 0) - y0      # сколько реально сдвинулось (у верха страницы вверх не едет)
-        if abs(back) > 1:
-            human_scroll(-back)
-
-
-def human_wait_page(lo=1.5, hi=4.0, timeout=20):
-    """После перехода: дождаться загрузки и «осмотреться» 1,5–4 с, иногда поводить курсором."""
-    t0 = time.time()
-    _h.wait_for_load(timeout)
-    _sleep(random.uniform(lo, hi), f"осмотреться после загрузки ({time.time() - t0:.1f} с грузилась)")
-    human_idle(p=0.5)
+        return
+    human_fidget(random.uniform(0.8, 2.5), why="пауза")
 
 
 # ---------------- клавиатура ----------------
@@ -457,5 +512,5 @@ def human_cursor_off():
     _os = None
 
 
-__all__ = ["human_move", "human_click", "human_click_text", "human_scroll", "human_idle", "human_wait_page",
+__all__ = ["human_move", "human_click", "human_click_text", "human_scroll", "human_idle", "human_wait_page", "human_fidget",
            "human_key", "human_type", "human_fill", "human_cursor_off", "hlog"]

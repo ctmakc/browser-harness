@@ -32,8 +32,12 @@ const ref = (snap, label) => { const m = snap.match(new RegExp(label + "[^\\n]*\
   console.log((await call("browser_mouse_click_xy", { x: 300, y: 200 })).slice(0, 200));
   const rc = await call("browser_run_code_unsafe", { code: "async (page) => { await page.locator('#b2').click(); await page.fill('#msg', 'run code text'); return typeof human; }" });
   console.log("run_code:", (rc.match(/### Result\n([^\n]*)/) || [, rc.slice(0, 200)])[1]);
-  const blocked = await call("browser_evaluate", { function: "() => document.getElementById('b2').click()" });
-  console.log("evaluate .click():", blocked.slice(0, 260));
+  const ev = await call("browser_evaluate", { function: "() => document.getElementById('b2').click()" });   // JS-клик → курсором
+  console.log("evaluate .click():", ev.includes("Error") ? ev.slice(0, 200) : "прошёл");
+  const mm = async () => JSON.parse((await call("browser_evaluate", { function: "() => JSON.stringify(window.__stats().mousemove)" })).match(/### Result\n"?(\d+)/)[1]);
+  const m0 = await mm();
+  await call("browser_wait_for", { time: 4 });                                                              // ожидание → мышь шевелится
+  console.log("mousemove_during_wait4s", (await mm()) - m0);
   const st = await call("browser_evaluate", { function: "() => JSON.stringify(window.__stats())" });
   const m = st.match(/\{\\?"mousemove[\s\S]*?\}(?=\"|\n|$)/);
   console.log("RESULT", (m ? m[0] : st).replace(/\\"/g, '"'), "seconds", ((Date.now() - t0) / 1000).toFixed(1));

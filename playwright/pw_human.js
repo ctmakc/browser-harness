@@ -8,9 +8,11 @@
 //   курсор по кривой Безье от прошлой точки с разгоном/торможением и иногда перелётом; пауза 0,4–2 с перед
 //   кликом; кнопка зажата 60–170 мс; точка — случайная внутри элемента; элемент вне экрана — докрутка колесом;
 //   ввод по буквам 70–230 мс с паузами «подумать»; текст длиннее PW_PASTE_OVER (400) — пауза и вставка целиком.
-// На площадках из human_sites.txt (общий список с browser-harness) ещё и сторож:
-//   page.evaluate / locator.evaluate / browser_evaluate с `.click()` или dispatchEvent(new MouseEvent('click'))
-//   отбиваются ошибкой; keyboard.insertText коротким текстом набирается по буквам.
+// Ожидания живые: goto, waitForLoadState, waitForTimeout, locator.waitFor и browser_wait_for — пока ждём, мышь
+// шевелится «от нетерпения» (подёргивания, курсор на соседние ссылки и кнопки без клика, изредка прокрутка).
+// На площадках из human_sites.txt (общий список с browser-harness) JS-клики в page.evaluate / locator.evaluate /
+// browser_evaluate (`.click()`, dispatchEvent(new MouseEvent('click'))) прокликиваются курсором по тем же элементам;
+// keyboard.insertText коротким текстом набирается по буквам.
 // Сырой ввод — только `await human.raw('причина', async () => { … })` в browser_run_code_unsafe или
 // маркер /*raw-ok: причина*/ в коде evaluate; каждый случай — строка в журнале.
 // Журнал: ~/.local/state/browser-harness/human.log (тот же, что у харнесса), имя профиля pw9333.
@@ -146,8 +148,8 @@ function pickPoint(b) {
   return [x, y];
 }
 
-async function boxInView(loc, timeout) {
-  const page = loc.page();
+async function boxInView(loc, timeout, page) {
+  page = page || loc.page();
   let b = await loc.boundingBox({ timeout: timeout || 15000 });
   const v = await viewport(page);
   for (let i = 0; b && i < 12 && (b.y + b.height < 60 || b.y > v.height - 60); i++) {
@@ -256,19 +258,119 @@ function rawNote(page, what) { if (rawWhy) jlog(page, "raw-" + what, `флаг: 
 
 const CLICK_RE = /\.click\s*\(\s*\)/;
 const DISPATCH_RE = /dispatchEvent\s*\(\s*new\s+(Mouse|Pointer)Event\s*\(\s*['"`](click|mousedown|mouseup|pointerdown|pointerup)/;
-function checkEval(page, fn, arg) {
-  if (OFF || depth > 0) return;
+// JS-клик на площадке из списка (el.click(), dispatchEvent(new MouseEvent('click'))) — элементы перехватываются
+// в странице и прокликиваются курсором; невидимый элемент (скрытая ссылка скачивания) — обычным JS-кликом с записью.
+function wantsConvert(page, fn, arg) {
+  if (OFF || depth > 0) return false;
   const code = (typeof fn === "function" ? fn.toString() : String(fn)) + " " + (typeof arg === "string" ? arg : "");
-  if (!CLICK_RE.test(code) && !DISPATCH_RE.test(code)) return;
-  const host = hostOf(page);
-  if (!guarded(host)) return;
+  if (!CLICK_RE.test(code) && !DISPATCH_RE.test(code)) return false;
+  if (!guarded(hostOf(page))) return false;
   const m = code.match(/\/\*\s*raw-ok:\s*([^*]{3,})\*\//);
-  if (rawWhy || m) { jlog(page, "raw-js", `флаг: ${rawWhy || m[1].trim()}`); return; }
-  jlog(page, "BLOCK js-click", (typeof arg === "string" && (CLICK_RE.test(arg) || DISPATCH_RE.test(arg)) ? arg : code).slice(0, 160));
-  throw new Error(`${host}: JS-клик (.click() / dispatchEvent MouseEvent) на площадке с аккаунтом запрещён (закон 08.12) — ` +
-    "кликайте browser_click по ref или locator.click() в browser_run_code_unsafe (идут курсором). " +
-    "Сырой ввод — только human.raw('причина', async () => …) или /*raw-ok: причина*/ в коде.");
+  if (rawWhy || m) { jlog(page, "raw-js", `флаг: ${rawWhy || m[1].trim()}`); return false; }
+  return true;
 }
+const CAPTURE_ON = () => {
+  const W = window;
+  if (!W.__bhOrigClick) W.__bhOrigClick = HTMLElement.prototype.click;
+  if (!W.__bhOrigDispatch) W.__bhOrigDispatch = EventTarget.prototype.dispatchEvent;
+  W.__bhClicks = [];
+  const add = (e) => { if (W.__bhClicks[W.__bhClicks.length - 1] !== e) W.__bhClicks.push(e); };
+  HTMLElement.prototype.click = function () { add(this); };
+  EventTarget.prototype.dispatchEvent = function (ev) {
+    if (this instanceof Element && ev instanceof MouseEvent && /^(click|dblclick|mousedown|mouseup|pointerdown|pointerup)$/.test(ev.type)) { add(this); return true; }
+    return W.__bhOrigDispatch.call(this, ev);
+  };
+};
+const CAPTURE_OFF = () => {
+  const W = window;
+  if (W.__bhOrigClick) HTMLElement.prototype.click = W.__bhOrigClick;
+  if (W.__bhOrigDispatch) EventTarget.prototype.dispatchEvent = W.__bhOrigDispatch;
+  return (W.__bhClicks || []).length;
+};
+async function convertEval(page, run) {
+  return inner(async () => {
+    await ORIG.pageEvaluate.call(page, CAPTURE_ON);
+    let r, n = 0;
+    try { r = await run(); } finally { n = await ORIG.pageEvaluate.call(page, CAPTURE_OFF).catch(() => 0); }
+    for (let i = 0; i < n; i++) {
+      const h = (await page.evaluateHandle((i) => window.__bhClicks[i], i)).asElement();
+      const vis = h && await ORIG.pageEvaluate.call(page, (i) => { const e = window.__bhClicks[i]; return !!(e && e.isConnected && e.getClientRects().length); }, i);
+      if (vis) {
+        await front(page);
+        const b = await boxInView(h, 15000, page);
+        const [x, y] = pickPoint(b);
+        const ms = await moveTo(page, x, y);
+        await sleep(rnd(400, 2000));
+        await ORIG.mouseDown.call(page.mouse, { button: "left", clickCount: 1 });
+        await sleep(rnd(60, 170));
+        await ORIG.mouseUp.call(page.mouse, { button: "left", clickCount: 1 });
+        jlog(page, "js-click→cursor", `элемент ${i + 1}/${n} в ${Math.round(x)},${Math.round(y)}, курсор ${ms} мс`);
+      } else {
+        await ORIG.pageEvaluate.call(page, (i) => window.__bhOrigClick.call(window.__bhClicks[i]), i);
+        jlog(page, "js-click-hidden", `элемент ${i + 1}/${n} невидим — JS-клик`);
+      }
+    }
+    return r;
+  });
+}
+
+// ---------- живое ожидание (владелец 08.12: «если он ждёт какой-то загрузки, то он может мышкой пошарудить
+// немножко от нетерпения») ----------
+const NEAR_FN = ([px, py]) => {
+  const out = [];
+  for (const e of document.querySelectorAll("a[href],button,[role=button],[role=tab],[role=link]")) {
+    if (e.closest("[aria-haspopup],[role=menu]")) continue;
+    const r = e.getBoundingClientRect();
+    if (r.width < 8 || r.height < 8 || r.bottom < 40 || r.top > innerHeight - 40 || r.right < 0 || r.left > innerWidth) continue;
+    const d = Math.hypot(r.left + r.width / 2 - px, r.top + r.height / 2 - py);
+    if (d > 40 && d < 380) out.push({ x: r.left, y: r.top, width: r.width, height: r.height });
+    if (out.length > 40) break;
+  }
+  return out;
+};
+async function fidget(page, ms, why = "ожидание") {
+  const end = Date.now() + ms;
+  let n = 0;
+  try {
+    const vis = await ORIG.pageEvaluate.call(page, () => document.visibilityState).catch(() => "visible");
+    if (vis !== "visible" || ms < 500) { const w = end - Date.now(); if (w > 0) await sleep(w); return 0; }
+    const v = await viewport(page);
+    var start = pos.get(page) ? [...pos.get(page)] : null;
+    const stopAt = end - (start ? 900 : 250);      // запас на возврат курсора
+    while (Date.now() < stopAt) {
+      const r = Math.random();
+      const p = pos.get(page) || [v.width / 2, v.height / 2];
+      if (r < 0.45) {
+        const a = rnd(0, 2 * Math.PI), d = rnd(5, 40);
+        await moveTo(page, Math.min(v.width - 5, Math.max(5, p[0] + Math.cos(a) * d)), Math.min(v.height - 5, Math.max(5, p[1] + Math.sin(a) * d))); n++;
+      } else if (r < 0.7) {
+        const near = await ORIG.pageEvaluate.call(page, NEAR_FN, p).catch(() => []);
+        if (near.length) { const [x, y] = pickPoint(near[Math.floor(Math.random() * near.length)]); await moveTo(page, x, y); n++; }
+      } else if (r < 0.8 && Date.now() < end - 2000) {
+        const y0 = await ORIG.pageEvaluate.call(page, () => scrollY).catch(() => 0);
+        const d = rnd(40, 140) * (y0 < 150 ? 1 : (Math.random() < 0.5 ? -1 : 1));
+        await wheel(page, d);
+        const back = (await ORIG.pageEvaluate.call(page, () => scrollY).catch(() => y0)) - y0;
+        if (Math.abs(back) > 1) { await sleep(rnd(300, 900)); await wheel(page, -back); }
+        n++;
+      }
+      await sleep(Math.max(0, Math.min(end - Date.now(), rnd(300, 1400))));
+    }
+    // курсор вернуть туда, где он был: после паузы часто идёт mouse.down() в ту же точку
+    if (n && start && (Math.abs((pos.get(page) || start)[0] - start[0]) > 2 || Math.abs((pos.get(page) || start)[1] - start[1]) > 2)) await moveTo(page, start[0], start[1]);
+  } catch { /* страница ушла на загрузку — доживаем паузу */ }
+  const w = end - Date.now(); if (w > 0) await sleep(w);
+  if (n) jlog(page, "fidget", `${why} ${(ms / 1000).toFixed(1)} с: мышь шевелилась ${n} раз`);
+  return n;
+}
+// шевелить мышью, пока идёт promise (загрузка, ожидание элемента)
+async function whileWaiting(page, promise, why) {
+  let done = false;
+  const p = Promise.resolve(promise).finally(() => { done = true; });
+  const loop = inner(async () => { await sleep(rnd(300, 800)); while (!done) await fidget(page, rnd(700, 1500), why); });
+  try { return await p; } finally { await loop.catch(() => {}); }
+}
+async function waitAlive(page, ms) { return inner(() => fidget(page, ms)); }
 
 const pageOf = new WeakMap();   // mouse/keyboard → page (у клиентских объектов Playwright ссылки на страницу нет)
 function pg(obj) { return pageOf.get(obj) || obj._page || null; }
@@ -335,8 +437,34 @@ function install(page) {
     if (!skip(this.page())) await inner(async () => { const b = await boxInView(this, options.timeout); if (b) { const [x, y] = pickPoint(b); await moveTo(this.page(), x, y); await sleep(rnd(300, 1200)); } });
     return ORIG.locSelect.call(this, values, options);
   };
-  L.evaluate = async function (fn, arg, options) { checkEval(this.page(), fn, arg); return ORIG.locEvaluate.call(this, fn, arg, options); };
-  P.evaluate = async function (fn, arg) { checkEval(this, fn, arg); return ORIG.pageEvaluate.call(this, fn, arg); };
+  L.evaluate = async function (fn, arg, options) {
+    if (wantsConvert(this.page(), fn, arg)) return convertEval(this.page(), () => ORIG.locEvaluate.call(this, fn, arg, options));
+    return ORIG.locEvaluate.call(this, fn, arg, options);
+  };
+  P.evaluate = async function (fn, arg) {
+    if (wantsConvert(this, fn, arg)) return convertEval(this, () => ORIG.pageEvaluate.call(this, fn, arg));
+    return ORIG.pageEvaluate.call(this, fn, arg);
+  };
+  // ожидания: пока страница грузится или ждём элемент — мышь шевелится; после перехода — «осмотреться»
+  const origGoto = P.goto, origWaitLoad = P.waitForLoadState, origWaitTimeout = P.waitForTimeout, origWaitFor = L.waitFor;
+  P.goto = async function (url, options) {
+    if (skip(this)) return origGoto.call(this, url, options);
+    const r = await whileWaiting(this, origGoto.call(this, url, options), "грузится");
+    await inner(() => fidget(this, rnd(1200, 3500), "осматриваюсь после загрузки"));
+    return r;
+  };
+  if (origWaitLoad) P.waitForLoadState = async function (state, options) {
+    if (skip(this)) return origWaitLoad.call(this, state, options);
+    return whileWaiting(this, origWaitLoad.call(this, state, options), "грузится");
+  };
+  if (origWaitTimeout) P.waitForTimeout = async function (ms) {
+    if (skip(this)) return origWaitTimeout.call(this, ms);
+    return inner(() => fidget(this, ms));
+  };
+  L.waitFor = async function (options) {
+    if (skip(this.page())) return origWaitFor.call(this, options);
+    return whileWaiting(this.page(), origWaitFor.call(this, options), "жду элемент");
+  };
   // page.click(selector) и т.п. → через локатор, чтобы получить человеческий путь
   for (const m of ["click", "dblclick", "fill", "type", "press", "hover", "check", "uncheck", "selectOption"]) {
     const o = P[m];
@@ -398,6 +526,8 @@ function api(page) {
     scroll: (dy) => inner(() => wheel(page, dy)),
     pause: (lo = 0.8, hi = 2.5) => sleep(rnd(lo * 1000, hi * 1000)),
     guarded: () => guarded(hostOf(page)),
+    wait: (seconds = 1.5) => waitAlive(page, seconds * 1000),
+    fidget: (seconds = 1.5) => waitAlive(page, seconds * 1000),
     raw: async (why, fn) => {
       if (!why || String(why).trim().length < 3) throw new Error("human.raw: нужна причина словами");
       jlog(page, "raw-on", why);
@@ -407,4 +537,4 @@ function api(page) {
   };
 }
 
-module.exports = { install, api, guarded, hostOf };
+module.exports = { install, api, guarded, hostOf, waitAlive };

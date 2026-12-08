@@ -17,10 +17,12 @@ cdp("Input.insertText") — и страница видела робота. Те�
    cdp("Input.insertText", text=...)                      → набор по буквам (или вставка с паузой);
    js("....click()")                                      → JS-клики перехватываются, по каждому элементу —
                                                             human_click; невидимый элемент — JS-клик с записью;
-   js("...dispatchEvent(new MouseEvent(...))")            → отбивается: RawInputBlocked.
-3) Сырой ввод на этих площадках — только с явным флагом и записью в журнал:
+   js("...dispatchEvent(new MouseEvent('click'))")      → то же: элемент прокликивается курсором.
+3) Нужен именно сырой ввод (редкий случай) — с причиной, она пишется в журнал:
        with raw_input("почему"):  ...           # или BH_RAW_INPUT="почему" в окружении
-4) Журнал: ~/.local/state/browser-harness/human.log (время, агент, сайт, что сделано) + строки «human …»
+4) Ожидания живые: wait(), human_pause() и wait_for_load() шевелят мышью «от нетерпения» (human_fidget:
+   подёргивания, курсор на соседние ссылки и кнопки без клика, изредка прокрутка туда-обратно) — владелец 08.12.
+5) Журнал: ~/.local/state/browser-harness/human.log (время, агент, сайт, что сделано) + строки «human …»
    в выводе скрипта. BH_HUMAN=off выключает пункт 1 (пункты 2–3 остаются), BH_HUMAN_TEST_HOSTS=хост,хост —
    добавить тестовые хосты к списку (для проверочной страницы).
 """
@@ -40,7 +42,7 @@ _orig = {}
 
 
 class RawInputBlocked(RuntimeError):
-    pass
+    """Оставлен для совместимости импорта; с 08.12 (второе слово владельца) сторож ничего не отбивает."""
 
 
 def _sites():
@@ -135,9 +137,15 @@ def _wrap_human(fn):
 
 _CLICK_RE = re.compile(r"\.click\s*\(\s*\)")
 _DISPATCH_RE = re.compile(r"dispatchEvent\s*\(\s*new\s+(Mouse|Pointer)Event\s*\(\s*['\"](click|mousedown|mouseup|pointerdown|pointerup)")
-_INSTALL_JS = ("(()=>{if(!window.__bhOrigClick)window.__bhOrigClick=HTMLElement.prototype.click;window.__bhClicks=[];"
-               "HTMLElement.prototype.click=function(){window.__bhClicks.push(this)};return 1})()")
-_RESTORE_JS = "(()=>{if(window.__bhOrigClick)HTMLElement.prototype.click=window.__bhOrigClick;return (window.__bhClicks||[]).length})()"
+_INSTALL_JS = ("(()=>{const W=window;if(!W.__bhOrigClick)W.__bhOrigClick=HTMLElement.prototype.click;"
+               "if(!W.__bhOrigDispatch)W.__bhOrigDispatch=EventTarget.prototype.dispatchEvent;W.__bhClicks=[];"
+               "const add=e=>{if(W.__bhClicks[W.__bhClicks.length-1]!==e)W.__bhClicks.push(e)};"
+               "HTMLElement.prototype.click=function(){add(this)};"
+               "EventTarget.prototype.dispatchEvent=function(ev){if(this instanceof Element&&(ev instanceof MouseEvent)&&"
+               "/^(click|dblclick|mousedown|mouseup|pointerdown|pointerup)$/.test(ev.type)){add(this);return true}"
+               "return W.__bhOrigDispatch.call(this,ev)};return 1})()")
+_RESTORE_JS = ("(()=>{const W=window;if(W.__bhOrigClick)HTMLElement.prototype.click=W.__bhOrigClick;"
+               "if(W.__bhOrigDispatch)EventTarget.prototype.dispatchEvent=W.__bhOrigDispatch;return (W.__bhClicks||[]).length})()")
 
 
 def _paste(text):
@@ -218,12 +226,6 @@ def _cdp(method, session_id=None, **params):
                 why = _raw_env()
                 if why:
                     jlog("raw-js", host, f"флаг: {why}; {expr[:80]}")
-                elif _DISPATCH_RE.search(expr):
-                    jlog("BLOCK js-mouse-event", host, expr[:120])
-                    raise RawInputBlocked(
-                        f"{host}: синтетическое событие мыши (dispatchEvent new MouseEvent) на площадке с аккаунтом "
-                        "запрещено (закон 08.12). Кликайте human_click(селектор) или click(x, y); "
-                        "сырой ввод — только `with raw_input('причина'):`.")
                 else:
                     return _js_clicks(method, session_id, params, host)
     return _orig["cdp"](method, session_id, **params)
@@ -280,18 +282,48 @@ def dispatch_key(selector, key="Enter", event="keypress"):
     jlog("dispatch_key→human", host, f"{selector} {key}")
 
 
+def wait(seconds=1.0):
+    """Пауза, как у человека: мышь шевелится (human_fidget), фоновую вкладку не трогает."""
+    if _off() or seconds < 0.6:
+        return time.sleep(seconds)
+    with _human_ctx():
+        _hm.human_fidget(seconds)
+
+
+def human_pause(lo=0.8, hi=2.5):
+    wait(random.uniform(lo, hi))
+
+
+def wait_for_load(timeout=15.0):
+    """Ждать загрузку страницы и пока ждём — шевелить мышью «от нетерпения»."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            if _orig["js"]("document.readyState") == "complete":
+                return True
+        except Exception:
+            pass
+        if _off():
+            time.sleep(0.3)
+        else:
+            with _human_ctx():
+                _hm.human_fidget(min(random.uniform(0.6, 1.4), max(0.0, deadline - time.time())), why="грузится")
+    return False
+
+
 def install(helpers_mod, human_mod):
     """Подключить сторож. Зовётся в конце helpers.py после подгрузки human.py."""
     global _h, _hm
     if _orig:
         return
     _h, _hm = helpers_mod, human_mod
-    for name in ("cdp", "click", "type_text", "press_key", "scroll", "dispatch_key"):
+    for name in ("cdp", "click", "type_text", "press_key", "scroll", "dispatch_key", "js", "wait", "wait_for_load", "human_pause"):
         if hasattr(helpers_mod, name):
             _orig[name] = getattr(helpers_mod, name)
     helpers_mod.cdp = _cdp
     for name, fn in (("click", click), ("type_text", type_text), ("press_key", press_key),
-                     ("scroll", scroll), ("dispatch_key", dispatch_key)):
+                     ("scroll", scroll), ("dispatch_key", dispatch_key), ("wait", wait),
+                     ("wait_for_load", wait_for_load), ("human_pause", human_pause)):
         if name in _orig:
             setattr(helpers_mod, name, fn)
     # действия самого human.py — без перехвата (у него свои CDP-вызовы ввода)

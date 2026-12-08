@@ -28,14 +28,17 @@ x, y = box("#b1"); click(x, y)                                   # сырой к
 js("document.getElementById('b2').click()")                      # JS-клик
 x, y = box("#name"); click(x, y); type_text("Hello human check 123")   # ввод целым текстом
 x, y = box("#msg"); click(x, y); cdp("Input.insertText", text="raw insert text")  # сырой insertText
-blocked = False
-try:
-    js("document.getElementById('b1').dispatchEvent(new MouseEvent('click',{bubbles:true}))")
-except Exception as e:
-    blocked = "RawInputBlocked" in type(e).__name__ or "запрещено" in str(e)
+before = len(js("window.__stats()")["clicks"])
+js("document.getElementById('b1').dispatchEvent(new MouseEvent('click',{bubbles:true}))")   # синтетический клик
+s1 = js("window.__stats()")
+dispatch_ok = len(s1["clicks"]) == before + 1 and s1["clicks"][-1] == "b1" and s1["untrusted"] == 0
+mm0 = s1["mousemove"]
+wait(4)                                                          # обычное ожидание — мышь должна шевелиться
+mm_wait = js("window.__stats()")["mousemove"] - mm0
 with raw_input("проверка флага в тесте 08.12"):
     x, y = box("#b2"); click(x, y)                               # сырой клик с флагом — проходит, пишется в журнал
 s = js("window.__stats()")
-s["dispatchEvent_blocked"] = blocked
+s["dispatchEvent_to_cursor"] = dispatch_ok
+s["mousemove_during_wait4s"] = mm_wait
 s["seconds"] = round(time.time() - t0, 1)
 print("RESULT", json.dumps(s, ensure_ascii=False))
