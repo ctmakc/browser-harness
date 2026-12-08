@@ -30,6 +30,8 @@ const ref = (snap, label) => { const m = snap.match(new RegExp(label + "[^\\n]*\
   console.log((await call("browser_type", { element: "имя", target: rn, ref: rn, text: "Hello human check 123" })).slice(0, 200));
   console.log((await call("browser_click", { element: "Далёкая кнопка", target: rf, ref: rf })).slice(0, 200));
   console.log((await call("browser_mouse_click_xy", { x: 300, y: 200 })).slice(0, 200));
+  const rc = await call("browser_run_code_unsafe", { code: "async (page) => { await page.locator('#b2').click(); await page.fill('#msg', 'run code text'); return typeof human; }" });
+  console.log("run_code:", (rc.match(/### Result\n([^\n]*)/) || [, rc.slice(0, 200)])[1]);
   const blocked = await call("browser_evaluate", { function: "() => document.getElementById('b2').click()" });
   console.log("evaluate .click():", blocked.slice(0, 260));
   const st = await call("browser_evaluate", { function: "() => JSON.stringify(window.__stats())" });

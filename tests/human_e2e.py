@@ -10,6 +10,18 @@ except Exception as e:
     print("human_guard нет:", e)
 open_url(URL, reload=True) if "open_url" in globals() else goto(URL)
 wait_for_load()
+if not js("!!document.querySelector('#b1')"):
+    # браузер за прокси (Chrome Тани) не видит локальный адрес — та же разметка на внешней странице example.com
+    import re
+    html = next(open(f).read() for f in ("/tmp/humantest/human_page.html", "/home/llm/Developer/browser-harness/tests/human_page.html") if os.path.exists(f))
+    open_url("https://example.com/", reload=True); wait_for_load()
+    human_guard.SITES.add("example.com")
+    body = re.search(r"<body>(.*?)<script>", html, re.S).group(1)
+    style = re.search(r"<style>(.*?)</style>", html, re.S).group(1)
+    script = re.search(r"<script>(.*?)</script>", html, re.S).group(1)
+    js("(()=>{document.head.insertAdjacentHTML('beforeend','<style>'+%s+'</style>');document.body.innerHTML=%s;return 1})()" % (json.dumps(style), json.dumps(body)))
+    js(script.replace("const S=", "window.S=").replace("window.__stats=", "window.__stats=") + ";1")
+    print("страница: example.com с проверочной разметкой")
 def box(sel):
     return js("(()=>{const r=document.querySelector(%s).getBoundingClientRect();return [r.left+r.width/2,r.top+r.height/2]})()" % json.dumps(sel))
 x, y = box("#b1"); click(x, y)                                   # сырой клик по точке
