@@ -55,7 +55,7 @@ function jlog(page, event, detail = "") {
     const ts = new Date();
     const p = (n) => String(n).padStart(2, "0");
     const stamp = `${ts.getFullYear()}-${p(ts.getMonth() + 1)}-${p(ts.getDate())} ${p(ts.getHours())}:${p(ts.getMinutes())}:${p(ts.getSeconds())}`;
-    fs.appendFileSync(LOG_FILE, `${stamp}\tpw-mcp-${process.pid}\t${NAME}\t${page ? hostOf(page) : ""}\t${event}\t${String(detail).slice(0, 200)}\n`);
+    fs.appendFileSync(LOG_FILE, `${stamp}\tpw-mcp-${process.pid}\t${NAME}\t${page ? hostOf(page) : ""}\t${event}\t${String(detail).replace(/\s+/g, " ").slice(0, 200)}\n`);
   } catch { /* журнал не должен ронять клик */ }
 }
 
@@ -264,7 +264,7 @@ function checkEval(page, fn, arg) {
   if (!guarded(host)) return;
   const m = code.match(/\/\*\s*raw-ok:\s*([^*]{3,})\*\//);
   if (rawWhy || m) { jlog(page, "raw-js", `флаг: ${rawWhy || m[1].trim()}`); return; }
-  jlog(page, "BLOCK js-click", code.slice(0, 120));
+  jlog(page, "BLOCK js-click", (typeof arg === "string" && (CLICK_RE.test(arg) || DISPATCH_RE.test(arg)) ? arg : code).slice(0, 160));
   throw new Error(`${host}: JS-клик (.click() / dispatchEvent MouseEvent) на площадке с аккаунтом запрещён (закон 08.12) — ` +
     "кликайте browser_click по ref или locator.click() в browser_run_code_unsafe (идут курсором). " +
     "Сырой ввод — только human.raw('причина', async () => …) или /*raw-ok: причина*/ в коде.");

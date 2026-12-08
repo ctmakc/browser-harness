@@ -75,7 +75,7 @@ def jlog(event, host="", detail=""):
     try:
         _LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
         with _LOG_FILE.open("a") as fh:
-            fh.write(f"{time.strftime('%F %T')}\t{_agent()}\t{getattr(_h, 'NAME', '')}\t{host}\t{event}\t{detail[:200]}\n")
+            fh.write(f"{time.strftime('%F %T')}\t{_agent()}\t{getattr(_h, 'NAME', '')}\t{host}\t{event}\t{' '.join(str(detail).split())[:200]}\n")
     except OSError:
         pass
     if os.environ.get("BH_HUMAN_LOG", "1") != "0":
