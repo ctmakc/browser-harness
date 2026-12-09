@@ -10,6 +10,7 @@
 Проходят: ночь; чужой Chrome (BU_NAME≠default или BU_CDP_WS не на :9222); человек в терминале;
 интерактивный агент (окно на экране владельца, его Telegram-канал); агент по прямой команде владельца; пассивное чтение уже открытой вкладки (PASSIVE_WHY_RX).
 С 08.12: владелец трогал мышь/клавиатуру < 10 мин назад (owner_present) — закрыто всем агентам днём и ночью.
+С 09.12: так же, пока он на встрече — камера включена или микрофон пишет (in_meeting).
 Отбитые попытки пишутся в ~/.local/state/browser-harness/night-gate.log.
 
 Вызовы: `python3 nightgate.py` (обёртка ~/.local/bin/browser-harness, код 0/75),
@@ -139,15 +140,87 @@ def idle_ms():
         return None
 
 
+# 09.12: признак встречи. 14:54 агент взял его Chrome посреди видеовстречи — мышь он не трогал, простой > 10 мин
+# («щаа встреча нетрогай барзуер!!!!»). Камера или микрофон в работе = он на встрече, Chrome закрыт как при работе мышью.
+# Пути — атрибуты модуля, чтобы тесты подменяли их.
+ASOUND_CAPTURE_GLOB = "/proc/asound/card*/pcm*c/sub*/status"   # захват микрофона: «state: RUNNING»
+UVC_IFACE_GLOB = "/sys/bus/usb/devices/*:*"                     # UVC-камера: поток видео = bAlternateSetting > 0
+VIDEO_DEV_GLOB = "/dev/video*"
+PROC_DIR = "/proc"
+# pipewire держит /dev/video* открытым всегда (с 04.12, PID 1515) — это не встреча; камеру включает его поток.
+VIDEO_IDLE_HOLDERS = {"pipewire", "wireplumber", "pipewire-media-session", "pipewire-media"}
+
+
+def _read(path):
+    try:
+        with open(path) as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def mic_capturing():
+    """Какое-то приложение пишет микрофон: в /proc/asound/card*/pcm*c/sub*/status стоит state: RUNNING."""
+    import glob
+    for st in sorted(glob.glob(ASOUND_CAPTURE_GLOB)):
+        if re.search(r"^state:\s*RUNNING\b", _read(st), re.M):
+            m = re.search(r"(card\d+)/pcm", st)
+            return m.group(1) if m else st          # card1
+    return ""
+
+
+def camera_streaming():
+    """Камера включена: UVC-интерфейс потока (класс 0e, подкласс 02) в альтернативной настройке > 0 (изохронный поток —
+    так включает камеру и pipewire), или /dev/video* держит открытым процесс кроме самого pipewire (fuser без pipewire)."""
+    import glob
+    for d in sorted(glob.glob(UVC_IFACE_GLOB)):
+        if _read(d + "/bInterfaceClass").strip() == "0e" and _read(d + "/bInterfaceSubClass").strip() == "02":
+            alt = _read(d + "/bAlternateSetting").strip()
+            if alt.isdigit() and int(alt) > 0:
+                return "поток " + d.rsplit("/", 1)[-1]
+    devs = set(glob.glob(VIDEO_DEV_GLOB))
+    if not devs:
+        return ""
+    for pd in glob.glob(PROC_DIR + "/[0-9]*"):
+        comm = _read(pd + "/comm").strip()
+        if comm in VIDEO_IDLE_HOLDERS:
+            continue
+        try:
+            fds = os.listdir(pd + "/fd")
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                tgt = os.readlink(f"{pd}/fd/{fd}")
+            except OSError:
+                continue
+            if tgt in devs:
+                return f"{tgt} держит {comm or '?'} {pd.rsplit('/', 1)[-1]}"
+    return ""
+
+
+def in_meeting():
+    """«на встрече (камера/микрофон: …)» или ''. BH_OWNER_MEETING=0 выключает признак."""
+    if os.environ.get("BH_OWNER_MEETING", "1") == "0":
+        return ""
+    cam, mic = camera_streaming(), mic_capturing()
+    if not (cam or mic):
+        return ""
+    parts = ([f"камера включена ({cam})"] if cam else []) + ([f"микрофон пишет ({mic})"] if mic else [])
+    return "на встрече (камера/микрофон: " + ", ".join(parts) + ")"
+
+
 def owner_present():
     """08.12 22:14 владелец голосом: «я не могу за своим компом работать… миллион агентов, которым всем нужен мой
     браузер». Трогал мышь или клавиатуру меньше PRESENT_S (10 мин) назад — он за компьютером: его Chrome закрыт
     для всех агентов и кронов, днём и ночью, с любой причиной; пускаем только его самого и окна на его экране.
     Агенты двигают курсор только событиями страницы (BH_HUMAN_CURSOR=cdp), поэтому их ввод его присутствием не считается."""
-    v = idle_ms()
-    if v is None or PRESENT_S <= 0:
-        return ""
-    if v < PRESENT_S * 1000:
+    # 09.12: на видеовстрече он мышь не трогает — камера или микрофон в работе тоже значат «он за компьютером»
+    meet = in_meeting()
+    if meet:
+        return meet
+    v = idle_ms() if PRESENT_S > 0 else None
+    if v is not None and v < PRESENT_S * 1000:
         return f"трогал мышь/клавиатуру {v // 1000} с назад"
     return ""
 
@@ -170,8 +243,10 @@ def decide(env=os.environ, t=None, tty=None, unit=None):
             return True, "живой коннектор владельца (его ChatGPT)"
         if hold:
             return False, f"владелец за компьютером, Chrome закрыт для агентов до {hold}"
-        return False, (f"владелец за компьютером ({present}); его Chrome занимать нельзя, пока он не отойдёт на "
-                       f"{PRESENT_S // 60} мин. Без его логина — tanya-harness (Chrome Тани); его кабинет — повторить позже")
+        wait = ("встреча не кончится (камера и микрофон выключатся)" if present.startswith("на встрече")
+                else f"он не отойдёт на {PRESENT_S // 60} мин")
+        return False, (f"владелец за компьютером ({present}); его Chrome занимать нельзя, пока {wait}. "
+                       "Без его логина — tanya-harness (Chrome Тани); его кабинет — повторить позже")
     if is_night(t):
         return True, "ночь"
     agent = env.get("BU_AGENT", "")
