@@ -10,7 +10,7 @@
 Проходят: ночь; чужой Chrome (BU_NAME≠default или BU_CDP_WS не на :9222); человек в терминале;
 интерактивный агент (окно на экране владельца, его Telegram-канал); агент по прямой команде владельца; пассивное чтение уже открытой вкладки (PASSIVE_WHY_RX).
 С 08.12: владелец трогал мышь/клавиатуру < 10 мин назад (owner_present) — закрыто всем агентам днём и ночью.
-С 09.12: так же, пока он на встрече — камера включена или микрофон пишет (in_meeting).
+С 09.12: так же, пока он на встрече — камера/микрофон у браузера по pw-dump или захват микрофона RUNNING (in_meeting).
 Отбитые попытки пишутся в ~/.local/state/browser-harness/night-gate.log.
 
 Вызовы: `python3 nightgate.py` (обёртка ~/.local/bin/browser-harness, код 0/75),
@@ -141,14 +141,22 @@ def idle_ms():
 
 
 # 09.12: признак встречи. 14:54 агент взял его Chrome посреди видеовстречи — мышь он не трогал, простой > 10 мин
-# («щаа встреча нетрогай барзуер!!!!»). Камера или микрофон в работе = он на встрече, Chrome закрыт как при работе мышью.
-# Пути — атрибуты модуля, чтобы тесты подменяли их.
+# («щаа встреча нетрогай барзуер!!!!»). Камера или микрофон отданы браузеру/звонилке = он на встрече, Chrome закрыт
+# как при работе мышью. pipewire (PID 1515) держит /dev/video0 открытым всегда — fuser по камере врёт; смотрим узлы
+# pipewire (pw-dump): Video/Source или Audio/Source в state running со ссылкой на поток браузера; запасной признак —
+# захват микрофона RUNNING в /proc/asound. Пути и команда — атрибуты модуля, тесты их подменяют.
+PW_DUMP_CMD = ["pw-dump"]
+PW_DUMP_TIMEOUT = 3
 ASOUND_CAPTURE_GLOB = "/proc/asound/card*/pcm*c/sub*/status"   # захват микрофона: «state: RUNNING»
-UVC_IFACE_GLOB = "/sys/bus/usb/devices/*:*"                     # UVC-камера: поток видео = bAlternateSetting > 0
+UVC_IFACE_GLOB = "/sys/bus/usb/devices/*:*"                     # запас без pipewire: поток UVC = bAlternateSetting > 0
 VIDEO_DEV_GLOB = "/dev/video*"
 PROC_DIR = "/proc"
-# pipewire держит /dev/video* открытым всегда (с 04.12, PID 1515) — это не встреча; камеру включает его поток.
 VIDEO_IDLE_HOLDERS = {"pipewire", "wireplumber", "pipewire-media-session", "pipewire-media"}
+# кто забирает камеру/микрофон на встрече: браузеры (Meet, Zoom в браузере) и звонилки. Наши записыватели
+# (meetmind gst-launch, pw-record) сюда не входят — забытая запись не держит Chrome по камере.
+MEETING_APP_RX = re.compile(
+    r"chrom|google chrome|firefox|brave|edge|opera|vivaldi|zoom|teams|skype|slack|discord|telegram|signal|webex|whatsapp",
+    re.I)
 
 
 def _read(path):
@@ -157,6 +165,57 @@ def _read(path):
             return f.read()
     except OSError:
         return ""
+
+
+def _pw_objects():
+    """Объекты pw-dump или None (pipewire недоступен)."""
+    import json
+    import subprocess
+    try:
+        out = subprocess.run(PW_DUMP_CMD, capture_output=True, text=True, timeout=PW_DUMP_TIMEOUT).stdout
+        objs = json.loads(out)
+        return objs if isinstance(objs, list) else None
+    except Exception:
+        return None
+
+
+def pw_meeting(objs=None):
+    """{"камера": [приложения], "микрофон": [...]}: работающий Video/Source или Audio/Source, связанный с работающим
+    потоком захвата браузера/звонилки. None — pw-dump не ответил."""
+    objs = _pw_objects() if objs is None else objs
+    if objs is None:
+        return None
+    nodes, clients = {}, {}
+    for o in objs:
+        t = o.get("type", "")
+        if t.endswith(":Node"):
+            nodes[o.get("id")] = o.get("info") or {}
+        elif t.endswith(":Client"):
+            clients[o.get("id")] = (o.get("info") or {}).get("props") or {}
+    found = {}
+    for o in objs:
+        if not o.get("type", "").endswith(":Link"):
+            continue
+        li = o.get("info") or {}
+        src, dst = nodes.get(li.get("output-node-id")), nodes.get(li.get("input-node-id"))
+        if not src or not dst or li.get("state") in ("error", "unlinked"):
+            continue
+        sc = (src.get("props") or {}).get("media.class", "")
+        dp = dst.get("props") or {}
+        if not dp.get("media.class", "").startswith("Stream/Input/"):
+            continue
+        if src.get("state") != "running" or dst.get("state") != "running":
+            continue
+        kind = "камера" if sc.startswith("Video/Source") else "микрофон" if sc.startswith("Audio/Source") else ""
+        if not kind:
+            continue                                   # монитор колонок и прочее — не встреча
+        cp = clients.get(dp.get("client.id"), {})
+        names = [dp.get("application.name"), dp.get("application.process.binary"), dp.get("node.name"),
+                 cp.get("application.name"), cp.get("application.process.binary")]
+        app = next((x for x in names if x and MEETING_APP_RX.search(str(x))), "")
+        if app and app not in found.setdefault(kind, []):
+            found[kind].append(app)
+    return {k: v for k, v in found.items() if v}
 
 
 def mic_capturing():
@@ -169,15 +228,19 @@ def mic_capturing():
     return ""
 
 
-def camera_streaming():
-    """Камера включена: UVC-интерфейс потока (класс 0e, подкласс 02) в альтернативной настройке > 0 (изохронный поток —
-    так включает камеру и pipewire), или /dev/video* держит открытым процесс кроме самого pipewire (fuser без pipewire)."""
+def _uvc_streaming():
     import glob
     for d in sorted(glob.glob(UVC_IFACE_GLOB)):
         if _read(d + "/bInterfaceClass").strip() == "0e" and _read(d + "/bInterfaceSubClass").strip() == "02":
             alt = _read(d + "/bAlternateSetting").strip()
             if alt.isdigit() and int(alt) > 0:
                 return "поток " + d.rsplit("/", 1)[-1]
+    return ""
+
+
+def _video_holder():
+    """/dev/video* открыт процессом кроме pipewire и его менеджера (камера напрямую, без pipewire)."""
+    import glob
     devs = set(glob.glob(VIDEO_DEV_GLOB))
     if not devs:
         return ""
@@ -203,11 +266,23 @@ def in_meeting():
     """«на встрече (камера/микрофон: …)» или ''. BH_OWNER_MEETING=0 выключает признак."""
     if os.environ.get("BH_OWNER_MEETING", "1") == "0":
         return ""
-    cam, mic = camera_streaming(), mic_capturing()
-    if not (cam or mic):
+    pw = pw_meeting()
+    parts = []
+    if pw is not None:
+        for kind, label in (("камера", "камера у"), ("микрофон", "микрофон у")):
+            if pw.get(kind):
+                parts.append(f"{label} {', '.join(pw[kind])}")
+    elif _uvc_streaming():                             # pipewire не ответил — смотрим поток камеры в ядре
+        parts.append(f"камера включена ({_uvc_streaming()})")
+    held = _video_holder()
+    if held:
+        parts.append(f"камера: {held}")
+    mic = mic_capturing()
+    if mic and not (pw or {}).get("микрофон"):
+        parts.append(f"микрофон пишет ({mic})")
+    if not parts:
         return ""
-    parts = ([f"камера включена ({cam})"] if cam else []) + ([f"микрофон пишет ({mic})"] if mic else [])
-    return "на встрече (камера/микрофон: " + ", ".join(parts) + ")"
+    return "на встрече (камера/микрофон: " + "; ".join(parts) + ")"
 
 
 def owner_present():
