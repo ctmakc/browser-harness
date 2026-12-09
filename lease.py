@@ -46,6 +46,7 @@ HOME = Path(os.environ.get("HOME", "/home/llm"))
 STATE = HOME / ".local/state/browser-harness"
 LOG = STATE / "lease.log"
 LEASE_IDLE = int(os.environ.get("BH_LEASE_IDLE", "600"))      # 10 мин простоя — аренда снимается
+QUEUE_CAP = int(os.environ.get("BH_LEASE_QUEUE_CAP", "2"))     # 08.12: агентов в очереди не больше 2
 try:                                                           # 3 мин без вызова при ждущих — аренда уходит очереди
     HANDOFF_IDLE = max(1, int(float(os.environ.get("BH_LEASE_HANDOFF_IDLE", "180"))))
 except ValueError:
@@ -526,6 +527,18 @@ def acquire(pid=None, env=os.environ, wait=None):
             if timed_out:                                # уходим — место в очереди освобождаем
                 if mine_pos is not None:
                     st["queue"].pop(mine_pos)
+            elif mine_pos is None and _in_agent(env) and QUEUE_CAP > 0 and \
+                    sum(1 for w in st["queue"] if _waiter_alive(w)) >= QUEUE_CAP:
+                # 08.12 22:14 владелец: «миллион агентов, которым всем нужен мой браузер». Очередь агентов не длиннее
+                # QUEUE_CAP (2): третьему — сразу отказ с подсказкой, куда идти, без ожидания.
+                L.save()
+                _log("BUSY75", {"name": me_name, "why": why},
+                     f"очередь полна ({QUEUE_CAP} ждут), держит {(lease or {}).get('name', '-')}")
+                sys.stderr.write(
+                    f"browser-harness: в Chrome владельца уже ждут {QUEUE_CAP} задачи — в очередь не ставлю, код {EXIT_BUSY}.\n"
+                    "  Без его логина — tanya-harness (Chrome Тани) или агентский Chrome :9333; тяжёлое и публичное —\n"
+                    "  hm-run / ssh hm-batch (Hostman, 8 ядер) или ssh aws-batch (AWS, 4 ядра). Его кабинет — повторить позже.\n")
+                return EXIT_BUSY
             elif mine_pos is None:                       # ждём — встаём в конец, стоим, пока жив наш PID
                 st["queue"].append({"id": me_id, "name": me_name, "why": why, "pid": pid or os.getpid(),
                                     "since": now, "seen": now, **_stamp(pid or os.getpid())})
