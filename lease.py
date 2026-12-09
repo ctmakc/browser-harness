@@ -423,6 +423,29 @@ def busy_text(st, me_id, now):
     return s
 
 
+def _owner_gate(env):
+    """Причина отказа предохранителя nightgate (владелец за компьютером) или ''. Днём/ночью — только присутствие."""
+    try:
+        import nightgate
+        if not (nightgate.desk_hold() or nightgate.owner_present()):
+            return ""
+        ok, reason = nightgate.decide(env)
+        return "" if ok else reason
+    except Exception:
+        return ""
+
+
+def _gate_blocks_lease(lease):
+    """Держатель — не окно на экране владельца, а владелец за компьютером: аренду можно снять сразу."""
+    try:
+        import nightgate
+        if not (nightgate.desk_hold() or nightgate.owner_present()):
+            return False
+        return not nightgate.INTERACTIVE_RX.match(lease.get("unit") or "-")
+    except Exception:
+        return False
+
+
 def acquire(pid=None, env=os.environ, wait=None):
     """0 — аренда наша (взята или продлена), EXIT_BUSY — занято. pid — процесс вызова (жив = аренда не стареет)."""
     if not applies(env) or exempt(env):
@@ -437,10 +460,27 @@ def acquire(pid=None, env=os.environ, wait=None):
     logged = False
     while True:
         now = time.time()
+        gate_reason = _owner_gate(env)
         with _Locked(env) as L:
             st = L.st
             _expire(st, now)
             lease = st.get("lease")
+            if gate_reason:
+                # 08.12 22:14 владелец: агенты заняли его браузер. Он за компьютером — ни взять, ни продлить, ни ждать:
+                # наша аренда снимается, место в очереди освобождается, код 75.
+                if lease and lease["id"] == me_id:
+                    _log("RELEASE", lease, f"владелец за компьютером: {gate_reason}")
+                    st["lease"] = None
+                st["queue"] = [w for w in st["queue"] if w["id"] != me_id]
+                L.save()
+                _log("BUSY75", {"name": me_name, "why": why}, f"владелец за компьютером: {gate_reason}")
+                sys.stderr.write(f"browser-harness: {gate_reason}. Код {EXIT_BUSY}.\n")
+                return EXIT_BUSY
+            if lease and lease["id"] != me_id and _gate_blocks_lease(lease):
+                # держит фоновый агент, а владелец за компьютером и Chrome просит он сам (окно на его экране)
+                _log("RELEASE", lease, "владелец за компьютером: Chrome отдан его окну, держатель снят")
+                st["lease"] = None
+                lease = None
             if lease and lease["id"] == me_id:          # наша — продлеваем
                 lease["last"] = now
                 if pid and pid not in lease.get("active", []):
