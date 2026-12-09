@@ -3,7 +3,7 @@
 09.12 14:54 агент взял Chrome владельца посреди видеовстречи: мышь он не трогал, простой > 10 мин.
 Теперь «на встрече (камера/микрофон: …)», когда:
   * в pipewire (pw-dump) Video/Source или Audio/Source в state running связан с работающим потоком захвата
-    браузера или звонилки (Chrome, Zoom, Teams…); pipewire держит /dev/video0 всегда — это не встреча;
+    браузера или звонилки (Chrome, Zoom, Teams…); то, что /dev/video0 открыт самим pipewire, встречей не считается;
   * или захват микрофона идёт: /proc/asound/card*/pcm*c/sub*/status = state: RUNNING;
   * или /dev/video* открыт процессом кроме pipewire.
 decide() тогда закрывает Chrome кодом 75 агенту и крону; человек в терминале и окно на экране владельца проходят.
@@ -99,7 +99,7 @@ def holder(pid, comm):
     os.symlink(video0, d / "fd" / "7")
 
 
-holder(1515, "pipewire")                    # pipewire держит камеру всегда — это не встреча
+holder(1515, "pipewire")                    # pipewire открыл камеру для клиента — сам по себе не встреча
 holder(1600, "wireplumber")
 
 AGENT = {"CLAUDECODE": "1", "BU_NAME": "default"}
