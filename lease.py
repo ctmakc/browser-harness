@@ -46,6 +46,7 @@ HOME = Path(os.environ.get("HOME", "/home/llm"))
 STATE = HOME / ".local/state/browser-harness"
 LOG = STATE / "lease.log"
 LEASE_IDLE = int(os.environ.get("BH_LEASE_IDLE", "600"))      # 10 мин простоя — аренда снимается
+QUEUE_CAP = int(os.environ.get("BH_LEASE_QUEUE_CAP", "2"))     # 08.12: агентов в очереди не больше 2
 try:                                                           # 3 мин без вызова при ждущих — аренда уходит очереди
     HANDOFF_IDLE = max(1, int(float(os.environ.get("BH_LEASE_HANDOFF_IDLE", "180"))))
 except ValueError:
@@ -423,6 +424,29 @@ def busy_text(st, me_id, now):
     return s
 
 
+def _owner_gate(env):
+    """Причина отказа предохранителя nightgate (владелец за компьютером) или ''. Днём/ночью — только присутствие."""
+    try:
+        import nightgate
+        if not (nightgate.desk_hold() or nightgate.owner_present()):
+            return ""
+        ok, reason = nightgate.decide(env)
+        return "" if ok else reason
+    except Exception:
+        return ""
+
+
+def _gate_blocks_lease(lease):
+    """Держатель — не окно на экране владельца, а владелец за компьютером: аренду можно снять сразу."""
+    try:
+        import nightgate
+        if not (nightgate.desk_hold() or nightgate.owner_present()):
+            return False
+        return not nightgate.INTERACTIVE_RX.match(lease.get("unit") or "-")
+    except Exception:
+        return False
+
+
 def acquire(pid=None, env=os.environ, wait=None):
     """0 — аренда наша (взята или продлена), EXIT_BUSY — занято. pid — процесс вызова (жив = аренда не стареет)."""
     if not applies(env) or exempt(env):
@@ -437,10 +461,27 @@ def acquire(pid=None, env=os.environ, wait=None):
     logged = False
     while True:
         now = time.time()
+        gate_reason = _owner_gate(env)
         with _Locked(env) as L:
             st = L.st
             _expire(st, now)
             lease = st.get("lease")
+            if gate_reason:
+                # 08.12 22:14 владелец: агенты заняли его браузер. Он за компьютером — ни взять, ни продлить, ни ждать:
+                # наша аренда снимается, место в очереди освобождается, код 75.
+                if lease and lease["id"] == me_id:
+                    _log("RELEASE", lease, f"владелец за компьютером: {gate_reason}")
+                    st["lease"] = None
+                st["queue"] = [w for w in st["queue"] if w["id"] != me_id]
+                L.save()
+                _log("BUSY75", {"name": me_name, "why": why}, f"владелец за компьютером: {gate_reason}")
+                sys.stderr.write(f"browser-harness: {gate_reason}. Код {EXIT_BUSY}.\n")
+                return EXIT_BUSY
+            if lease and lease["id"] != me_id and _gate_blocks_lease(lease):
+                # держит фоновый агент, а владелец за компьютером и Chrome просит он сам (окно на его экране)
+                _log("RELEASE", lease, "владелец за компьютером: Chrome отдан его окну, держатель снят")
+                st["lease"] = None
+                lease = None
             if lease and lease["id"] == me_id:          # наша — продлеваем
                 lease["last"] = now
                 if pid and pid not in lease.get("active", []):
@@ -486,6 +527,18 @@ def acquire(pid=None, env=os.environ, wait=None):
             if timed_out:                                # уходим — место в очереди освобождаем
                 if mine_pos is not None:
                     st["queue"].pop(mine_pos)
+            elif mine_pos is None and _in_agent(env) and QUEUE_CAP > 0 and \
+                    sum(1 for w in st["queue"] if _waiter_alive(w)) >= QUEUE_CAP:
+                # 08.12 22:14 владелец: «миллион агентов, которым всем нужен мой браузер». Очередь агентов не длиннее
+                # QUEUE_CAP (2): третьему — сразу отказ с подсказкой, куда идти, без ожидания.
+                L.save()
+                _log("BUSY75", {"name": me_name, "why": why},
+                     f"очередь полна ({QUEUE_CAP} ждут), держит {(lease or {}).get('name', '-')}")
+                sys.stderr.write(
+                    f"browser-harness: в Chrome владельца уже ждут {QUEUE_CAP} задачи — в очередь не ставлю, код {EXIT_BUSY}.\n"
+                    "  Без его логина — tanya-harness (Chrome Тани) или агентский Chrome :9333; тяжёлое и публичное —\n"
+                    "  hm-run / ssh hm-batch (Hostman, 8 ядер) или ssh aws-batch (AWS, 4 ядра). Его кабинет — повторить позже.\n")
+                return EXIT_BUSY
             elif mine_pos is None:                       # ждём — встаём в конец, стоим, пока жив наш PID
                 st["queue"].append({"id": me_id, "name": me_name, "why": why, "pid": pid or os.getpid(),
                                     "since": now, "seen": now, **_stamp(pid or os.getpid())})
