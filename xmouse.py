@@ -9,26 +9,17 @@ from Xlib.ext import xtest
 d = display.Display(os.environ.get("BU_XDISPLAY", ":0"))
 
 
-def idle_ms():
-    """Сколько мс владелец не трогал мышь и клавиатуру (XScreenSaver); сбой — 0, то есть «он за машиной»."""
-    try:
-        import ctypes
-        x, xss = ctypes.CDLL("libX11.so.6"), ctypes.CDLL("libXss.so.1")
-        x.XOpenDisplay.restype = ctypes.c_void_p
-        x.XDefaultRootWindow.restype = ctypes.c_ulong
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))     # -I не кладёт папку скрипта в путь
+import owninput  # noqa: E402
 
-        class Info(ctypes.Structure):
-            _fields_ = [("window", ctypes.c_ulong), ("state", ctypes.c_int), ("kind", ctypes.c_int),
-                        ("til_or_since", ctypes.c_ulong), ("idle", ctypes.c_ulong), ("eventMask", ctypes.c_ulong)]
-        xss.XScreenSaverAllocInfo.restype = ctypes.POINTER(Info)
-        dp = ctypes.c_void_p(x.XOpenDisplay(os.environ.get("BU_XDISPLAY", ":0").encode()))
-        i = xss.XScreenSaverAllocInfo()
-        xss.XScreenSaverQueryInfo(dp, ctypes.c_ulong(x.XDefaultRootWindow(dp)), i)
-        v = int(i.contents.idle)
-        x.XCloseDisplay(dp)
-        return v
-    except Exception:
-        return 0
+# 09.12: каждое наше движение — в окно своего ввода (owninput.py), иначе nightgate принимал его за руку владельца
+mark = owninput.Marker()
+
+
+def idle_ms():
+    """Сколько мс владелец не трогал мышь и клавиатуру — без нашего XTest; сбой — 0, то есть «он за машиной»."""
+    v = owninput.owner_idle_ms()
+    return 0 if v is None else v
 
 
 # 05.12: курсор, который ставили мы, и отказ, если владелец взял мышь (его курсор ушёл не туда, куда ставили мы)
@@ -58,7 +49,10 @@ for line in sys.stdin:
         p = d.screen().root.query_pointer()
         if abs(p.root_x - last[0]) > 3 or abs(p.root_y - last[1]) > 3:
             gave_up = True      # владелец двигает мышь — больше не трогаем его курсор до конца скрипта
+            mark.owner()        # и это его ввод, ворота должны его видеть
             continue
+    mark.tick()
     xtest.fake_input(d, X.MotionNotify, x=x, y=y)
     d.sync()
     last = (x, y)
+mark.flush()

@@ -22,6 +22,11 @@ import re
 import sys
 from pathlib import Path
 
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+import owninput  # noqa: E402  метка ввода харнесса (XTest), 09.12
+
 TZ = "America/Toronto"
 NIGHT_FROM, NIGHT_TO = 23, 7          # окно автоматики: 23:00–07:00
 EXIT_CODE = 75
@@ -113,31 +118,20 @@ def desk_hold():
 PRESENT_S = int(os.environ.get("BH_OWNER_PRESENT_S", "600"))
 
 
-def idle_ms():
-    """Сколько мс владелец не трогал мышь и клавиатуру на своём экране :0 (XScreenSaver). Нет доступа к X — None."""
-    try:
-        import ctypes
-        x, xss = ctypes.CDLL("libX11.so.6"), ctypes.CDLL("libXss.so.1")
-        x.XOpenDisplay.restype = ctypes.c_void_p
-        x.XDefaultRootWindow.restype = ctypes.c_ulong
+def x_idle_ms():
+    """Простой X на экране :0 (XScreenSaver): любой ввод, и XTest харнесса тоже. Нет доступа к X — None."""
+    return owninput.x_idle_ms()
 
-        class Info(ctypes.Structure):
-            _fields_ = [("window", ctypes.c_ulong), ("state", ctypes.c_int), ("kind", ctypes.c_int),
-                        ("til_or_since", ctypes.c_ulong), ("idle", ctypes.c_ulong), ("eventMask", ctypes.c_ulong)]
-        xss.XScreenSaverAllocInfo.restype = ctypes.POINTER(Info)
-        if not os.environ.get("XAUTHORITY"):
-            os.environ["XAUTHORITY"] = os.path.join(os.environ.get("HOME", "/home/llm"), ".Xauthority")
-        raw = x.XOpenDisplay(os.environ.get("BU_XDISPLAY", ":0").encode())
-        if not raw:
-            return None
-        dp = ctypes.c_void_p(raw)
-        i = xss.XScreenSaverAllocInfo()
-        xss.XScreenSaverQueryInfo(dp, ctypes.c_ulong(x.XDefaultRootWindow(dp)), i)
-        v = int(i.contents.idle)
-        x.XCloseDisplay(dp)
-        return v
-    except Exception:
+
+def idle_ms():
+    """Сколько мс владелец не трогал мышь и клавиатуру на своём экране :0. Нет доступа к X — None.
+    09.12 22:26 и 22:46: XTest харнесса (fill_saved_password, курсор human.py) сбрасывал простой X, и агенты,
+    вошедшие при простое 10 мин, через 2–5 с отбивали сами себя и всю очередь кодом 75. Ввод харнесса
+    помечается окном (owninput.py); событие X внутри окна — наше, простой считаем от его последнего ввода до окна."""
+    x = x_idle_ms()
+    if x is None:
         return None
+    return owninput.owner_idle_ms(x)
 
 
 # 09.12: признак встречи. 14:54 агент взял его Chrome посреди видеовстречи — мышь он не трогал, простой > 10 мин

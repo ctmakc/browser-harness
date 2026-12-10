@@ -23,7 +23,13 @@ while w and not isinstance(w, int):
 if not cls or "chrome" not in " ".join(cls).lower():
     print(f"xkeys: фокус не у Chrome ({cls}), клавиши не отправлены", file=sys.stderr)
     sys.exit(3)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import owninput  # noqa: E402  09.12: наши клавиши — в окно своего ввода, простой владельца они не сбрасывают
+
+mark = owninput.Marker()
 for k in sys.argv[1:]:
     kc = d.keysym_to_keycode(XK.string_to_keysym(k))
+    mark.tick()
     xtest.fake_input(d, X.KeyPress, kc); d.sync(); time.sleep(0.05)
     xtest.fake_input(d, X.KeyRelease, kc); d.sync(); time.sleep(0.4)
+mark.flush()
