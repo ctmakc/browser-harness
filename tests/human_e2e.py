@@ -1,7 +1,13 @@
 # Проверка человеческого ввода по умолчанию (08.12). Скрипт пишется «по старинке», как агенты до правки:
 # click(x, y), js("...click()"), type_text(), cdp("Input.insertText") — без флагов и без human_*.
 # Запуск: BH_HUMAN_TEST_HOSTS=127.0.0.1 <харнесс> < tests/human_e2e.py  (TEST_URL — адрес страницы human_page.html)
+# 13.12 (владелец: «затупы мышкой, чехарда мышкой, клики не по центру кнопок»): вторая часть включает редкие
+# действия на каждый шаг и проверяет по странице и по журналу human.log: клик не в центр, заминку с микродрожью,
+# промах с поправкой, крюк в сторону, опечатки с Backspace, чтение ленты, перечитывание перед «Опубликовать».
 import json, os, time
+from pathlib import Path
+_LOGF = Path(os.environ.get("BH_HOME", "/home/llm")) / ".local/state/browser-harness/human.log"
+_log0 = _LOGF.stat().st_size if _LOGF.exists() else 0
 URL = os.environ.get("TEST_URL", "http://127.0.0.1:18765/human_page.html")
 t0 = time.time()
 try:  # тестовый хост в список площадок и там, куда окружение не доходит (claw по ssh)
@@ -42,3 +48,44 @@ s["dispatchEvent_to_cursor"] = dispatch_ok
 s["mousemove_during_wait4s"] = mm_wait
 s["seconds"] = round(time.time() - t0, 1)
 print("RESULT", json.dumps(s, ensure_ascii=False))
+
+# ---------- 13.12: живость ----------
+import human
+human._MISS_P, human._DETOUR_P, human._TYPO_P = 1.0, 1.0, 0.09     # каждое редкое действие — на каждом шаге
+n0 = len(js("window.__stats()")["clicks"])
+human_click("#b1")                                                # промах + крюк + заминка + клик не в центр
+x, y = box("#b2"); click(x, y)                                    # точка ровно в центре от скрипта → сдвиг внутри кнопки
+TXT = "Привет, это проверка живого набора и some english words for typos"
+human_fill("#msg", TXT)                                           # опечатки с исправлением Backspace
+y_before = js("scrollY")
+human_read(6)                                                     # чтение ленты с возвратом
+y_after = js("scrollY")
+human._MISS_P, human._DETOUR_P = 0.0, 0.0
+human_click("#pub")                                               # «Опубликовать»: перечитать до, смотреть ленту после
+s2 = js("window.__stats()")
+lines = [l.split("\t")[-1].strip() for l in _LOGF.read_bytes()[_log0:].decode(errors="replace").splitlines() if "\thlog\t" in l]
+def has(word, lines=lines):
+    hit = [l for l in lines if word in l]
+    return hit[0][:150] if hit else None
+offs = [o for o in s2["offsets"][n0:] if not o[0].endswith("(JS)")]
+checks = {
+    "клик не в центр (страница)": all(abs(o[1]) + abs(o[2]) >= 1 for o in offs) and len(offs) >= 3,
+    "точка скрипта сдвинута в кнопке (журнал)": has("точка скрипта"),
+    "заминка перед кликом (журнал)": has("наведение с микродрожью"),
+    "промах с поправкой (журнал)": has("промах мимо кнопки"),
+    "лишнее движение (журнал)": has("крюк в сторону"),
+    "опечатка исправлена (журнал)": has("опечатка:"),
+    "Backspace дошёл до страницы": s2["backspace"] > 0,
+    "текст в поле верный после опечаток": s2["msg_text"] == TXT,
+    "чтение ленты (журнал)": has("читаю ленту"),
+    "прокрутка колесом была": s2["wheel"] > s["wheel"] if "wheel" in s else s2["wheel"] > 0,
+    "после чтения вернулся": abs((y_after or 0) - (y_before or 0)) <= 3,
+    "перечитал перед публикацией (журнал)": has("перечитываю перед публикацией"),
+    "после публикации смотрел ленту (журнал)": has("после публикации"),
+    "недоверенных событий 0": s2["untrusted"] == 0,
+}
+for k, v in checks.items():
+    print("CHECK", "ok  " if v else "FAIL", k, "|", v if isinstance(v, str) else "")
+print("OFFSETS", offs)
+print("RESULT2", json.dumps({"ok": all(bool(v) for v in checks.values()), "failed": [k for k, v in checks.items() if not v],
+      "backspace": s2["backspace"], "wheel": s2["wheel"], "seconds": round(time.time() - t0, 1)}, ensure_ascii=False))

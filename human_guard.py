@@ -5,7 +5,9 @@
 cdp("Input.insertText") — и страница видела робота. Теперь helpers подключает этот сторож, и:
 
 1) Везде (любой сайт) обычные функции helpers сами идут через human.py:
-   click(x, y)         → human_click((x, y)): курсор по кривой, пауза 0,4–2 с, кнопка зажата 60–170 мс;
+   click(x, y)         → human_click((x, y)): курсор по кривой, заминка с микродрожью, кнопка зажата 60–170 мс;
+                         точка (x, y) — обычно центр кнопки — сдвигается в случайную точку внутри той же кнопки,
+                         изредка промах мимо и поправка, крюк в сторону (13.12, владелец: «клики не по центру»);
    type_text(text)     → human_type(text): по буквам с живыми паузами; длиннее BH_PASTE_OVER (400)
                          символов — пауза и вставка целиком, как из буфера;
    press_key(key)      → короткая пауза перед клавишей;
@@ -14,6 +16,7 @@ cdp("Input.insertText") — и страница видела робота. Те�
 2) На площадках из human_sites.txt (Facebook, Instagram, LinkedIn, YouTube, TikTok, Kijiji, Google, X,
    Reddit, Marketplace…) ловится и сырой ввод мимо функций:
    cdp("Input.dispatchMouseEvent", type="mousePressed")  → перед нажатием курсор доводится к точке и пауза;
+   cdp("Input.dispatchMouseEvent", type="mouseMoved")    → курсор идёт к точке по кривой (13.12), без прыжка;
    cdp("Input.insertText", text=...)                      → набор по буквам (или вставка с паузой);
    js("....click()")                                      → JS-клики перехватываются, по каждому элементу —
                                                             human_click; невидимый элемент — JS-клик с записью;
@@ -39,6 +42,7 @@ _raw_why = None       # with raw_input("…")
 _host_cache = (0.0, "")
 _h = _hm = None
 _orig = {}
+_shift = {}          # сырой клик сдвинут с центра: (x, y) скрипта → точка нажатия, для отпускания кнопки
 
 
 class RawInputBlocked(RuntimeError):
@@ -203,11 +207,31 @@ def _cdp(method, session_id=None, **params):
             if why:
                 jlog("raw-click", host, f"{params.get('x')},{params.get('y')} флаг: {why}")
             else:
+                # 13.12: точка скрипта (обычно центр кнопки) → случайная точка внутри той же кнопки; отпускание кнопки
+                # мыши с теми же координатами придёт туда же (_shift)
                 x, y = float(params.get("x", 0)), float(params.get("y", 0))
                 with _human_ctx():
-                    _hm.human_move(x, y, why="сырой клик → курсор")
-                    _hm._sleep(random.uniform(0.4, 1.6), "перед кликом")
-                jlog("raw-click→human", host, f"{x:.0f},{y:.0f}")
+                    nx, ny, _b = _hm._retarget(x, y)
+                    _hm.human_move(nx, ny, why="сырой клик → курсор")
+                    _hm._dwell(nx, ny, 0.3, 1.4)
+                _shift[(round(x, 1), round(y, 1))] = (nx, ny)
+                params = dict(params, x=nx, y=ny)
+                jlog("raw-click→human", host, f"{x:.0f},{y:.0f} → {nx:.0f},{ny:.0f}")
+    elif (method == "Input.dispatchMouseEvent" and params.get("type") == "mouseMoved"
+          and params.get("button", "none") == "none" and not params.get("buttons")):
+        # 13.12: сырой перенос мыши (скрипт ставит курсор в точку прыжком перед нажатием) — на площадке из списка
+        # курсор идёт туда по кривой; перетаскивание с зажатой кнопкой не трогаем
+        host = _host()
+        if guarded(host) and not _raw_env():
+            x, y = float(params.get("x", 0)), float(params.get("y", 0))
+            with _human_ctx():
+                _hm.human_move(x, y, why="сырой перенос мыши → кривая")
+            return {}
+    elif method == "Input.dispatchMouseEvent" and params.get("type") == "mouseReleased" and _shift:
+        k = (round(float(params.get("x", 0)), 1), round(float(params.get("y", 0)), 1))
+        if k in _shift:
+            nx, ny = _shift.pop(k)
+            params = dict(params, x=nx, y=ny)
     elif method == "Input.insertText" and len(params.get("text") or "") > 1:
         host = _host()
         if guarded(host):
@@ -300,6 +324,12 @@ def wait_for_load(timeout=15.0):
     while time.time() < deadline:
         try:
             if _orig["js"]("document.readyState") == "complete":
+                if not _off():      # 13.12: первый заход на страницу площадки — почитать ленту, потом действовать
+                    with _human_ctx():
+                        try:
+                            _hm.read_on_arrival()
+                        except Exception as e:
+                            _hm.hlog("чтение ленты прервано:", str(e)[:80])
                 return True
         except Exception:
             pass

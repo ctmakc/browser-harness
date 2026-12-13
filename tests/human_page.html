@@ -1,24 +1,28 @@
 <!doctype html>
 <html lang="ru"><head><meta charset="utf-8"><title>human-test</title>
-<style>body{font:16px sans-serif;margin:40px;height:2200px}button{padding:14px 28px;margin:30px}input{font-size:18px;padding:8px;width:360px}
+<style>body{font:16px sans-serif;margin:40px;min-height:2200px}.post{margin:22px 0}button{padding:14px 28px;margin:30px}input{font-size:18px;padding:8px;width:360px}
 #far{position:absolute;top:1500px;left:300px}</style></head>
 <body>
 <h1>Проверка человеческого ввода</h1>
 <button id="b1">Первая кнопка</button><button id="b2">Вторая кнопка</button>
 <p><input id="name" placeholder="имя"></p>
 <p><textarea id="msg" rows="4" cols="50"></textarea></p>
+<p><button id="pub">Опубликовать</button></p>
+<div id="feed"><p class="post">Пост ленты №1: обычный текст, чтобы было что читать и прокручивать.</p><p class="post">Пост ленты №2: обычный текст, чтобы было что читать и прокручивать.</p><p class="post">Пост ленты №3: обычный текст, чтобы было что читать и прокручивать.</p><p class="post">Пост ленты №4: обычный текст, чтобы было что читать и прокручивать.</p><p class="post">Пост ленты №5: обычный текст, чтобы было что читать и прокручивать.</p><p class="post">Пост ленты №6: обычный текст, чтобы было что читать и прокручивать.</p><p class="post">Пост ленты №7: обычный текст, чтобы было что читать и прокручивать.</p><p class="post">Пост ленты №8: обычный текст, чтобы было что читать и прокручивать.</p><p class="post">Пост ленты №9: обычный текст, чтобы было что читать и прокручивать.</p><p class="post">Пост ленты №10: обычный текст, чтобы было что читать и прокручивать.</p><p class="post">Пост ленты №11: обычный текст, чтобы было что читать и прокручивать.</p><p class="post">Пост ленты №12: обычный текст, чтобы было что читать и прокручивать.</p><p class="post">Пост ленты №13: обычный текст, чтобы было что читать и прокручивать.</p><p class="post">Пост ленты №14: обычный текст, чтобы было что читать и прокручивать.</p><p class="post">Пост ленты №15: обычный текст, чтобы было что читать и прокручивать.</p><p class="post">Пост ленты №16: обычный текст, чтобы было что читать и прокручивать.</p><p class="post">Пост ленты №17: обычный текст, чтобы было что читать и прокручивать.</p><p class="post">Пост ленты №18: обычный текст, чтобы было что читать и прокручивать.</p><p class="post">Пост ленты №19: обычный текст, чтобы было что читать и прокручивать.</p><p class="post">Пост ленты №20: обычный текст, чтобы было что читать и прокручивать.</p><p class="post">Пост ленты №21: обычный текст, чтобы было что читать и прокручивать.</p><p class="post">Пост ленты №22: обычный текст, чтобы было что читать и прокручивать.</p><p class="post">Пост ленты №23: обычный текст, чтобы было что читать и прокручивать.</p><p class="post">Пост ленты №24: обычный текст, чтобы было что читать и прокручивать.</p><p class="post">Пост ленты №25: обычный текст, чтобы было что читать и прокручивать.</p><p class="post">Пост ленты №26: обычный текст, чтобы было что читать и прокручивать.</p><p class="post">Пост ленты №27: обычный текст, чтобы было что читать и прокручивать.</p><p class="post">Пост ленты №28: обычный текст, чтобы было что читать и прокручивать.</p><p class="post">Пост ленты №29: обычный текст, чтобы было что читать и прокручивать.</p><p class="post">Пост ленты №30: обычный текст, чтобы было что читать и прокручивать.</p><p class="post">Пост ленты №31: обычный текст, чтобы было что читать и прокручивать.</p><p class="post">Пост ленты №32: обычный текст, чтобы было что читать и прокручивать.</p><p class="post">Пост ленты №33: обычный текст, чтобы было что читать и прокручивать.</p><p class="post">Пост ленты №34: обычный текст, чтобы было что читать и прокручивать.</p><p class="post">Пост ленты №35: обычный текст, чтобы было что читать и прокручивать.</p><p class="post">Пост ленты №36: обычный текст, чтобы было что читать и прокручивать.</p><p class="post">Пост ленты №37: обычный текст, чтобы было что читать и прокручивать.</p><p class="post">Пост ленты №38: обычный текст, чтобы было что читать и прокручивать.</p><p class="post">Пост ленты №39: обычный текст, чтобы было что читать и прокручивать.</p><p class="post">Пост ленты №40: обычный текст, чтобы было что читать и прокручивать.</p></div>
 <button id="far">Далёкая кнопка</button>
 <script>
-const S={mm:0,mmT:0,mmU:0,ev:0,untrusted:0,clicks:[],keys:[],untrustedTypes:{}};
+const S={bs:0,wheel:0,pub:0,mm:0,mmT:0,mmU:0,ev:0,untrusted:0,clicks:[],keys:[],untrustedTypes:{}};
 const types=['mousemove','mousedown','mouseup','click','pointerdown','pointerup','keydown','keyup','input','wheel','pointermove'];
 for(const t of types)addEventListener(t,e=>{S.ev++;if(!e.isTrusted){S.untrusted++;S.untrustedTypes[t]=(S.untrustedTypes[t]||0)+1}
  if(t==='mousemove'){S.mm++;e.isTrusted?S.mmT++:S.mmU++}
- if(t==='click')S.clicks.push({id:e.target.id||e.target.tagName,trusted:e.isTrusted,t:Date.now()});
+ if(t==='click'){const tg=e.target.closest('button,input,textarea')||e.target;const r=tg.getBoundingClientRect();S.clicks.push({id:tg.id||tg.tagName,trusted:e.isTrusted,t:Date.now(),dx:Math.round(e.clientX-(r.left+r.width/2)),dy:Math.round(e.clientY-(r.top+r.height/2))})}
+ if(t==='keydown'&&e.key==='Backspace')S.bs++;
+ if(t==='wheel')S.wheel++;
  if(t==='keydown'&&e.key.length===1)S.keys.push(Date.now());},{capture:true,passive:true});
 window.__stats=()=>{const iv=[];for(let i=1;i<S.keys.length;i++)iv.push(S.keys[i]-S.keys[i-1]);
  const s=[...iv].sort((a,b)=>a-b);const q=p=>s.length?s[Math.floor(p*(s.length-1))]:0;
  const mean=iv.length?iv.reduce((a,b)=>a+b,0)/iv.length:0;const sd=iv.length?Math.sqrt(iv.reduce((a,b)=>a+(b-mean)**2,0)/iv.length):0;
  return {mousemove:S.mm,mousemove_trusted:S.mmT,events:S.ev,untrusted:S.untrusted,untrusted_types:S.untrustedTypes,
-  clicks:S.clicks.map(c=>c.id+(c.trusted?'':'(JS)')),keys:S.keys.length,key_ms_min:q(0),key_ms_median:q(.5),key_ms_max:q(1),
-  key_ms_sd:Math.round(sd),name:document.getElementById('name').value,msg:document.getElementById('msg').value.length}};
+  clicks:S.clicks.map(c=>c.id+(c.trusted?'':'(JS)')),offsets:S.clicks.map(c=>[c.id,c.dx,c.dy]),backspace:S.bs,wheel:S.wheel,scrollY:Math.round(scrollY),keys:S.keys.length,key_ms_min:q(0),key_ms_median:q(.5),key_ms_max:q(1),
+  key_ms_sd:Math.round(sd),name:document.getElementById('name').value,msg:document.getElementById('msg').value.length,msg_text:document.getElementById('msg').value}};
 </script></body></html>
