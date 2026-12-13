@@ -210,11 +210,17 @@ def _cdp(method, session_id=None, **params):
                 # 13.12: точка скрипта (обычно центр кнопки) → случайная точка внутри той же кнопки; отпускание кнопки
                 # мыши с теми же координатами придёт туда же (_shift)
                 x, y = float(params.get("x", 0)), float(params.get("y", 0))
-                with _human_ctx():
-                    nx, ny, _b = _hm._retarget(x, y)
-                    _hm.human_move(nx, ny, why="сырой клик → курсор")
-                    _hm._dwell(nx, ny, 0.3, 1.4)
-                _shift[(round(x, 1), round(y, 1))] = (nx, ny)
+                k = (round(x, 1), round(y, 1))
+                last = _shift.get("last")
+                if last and last[0] == k and time.time() - last[2] < 1.5:
+                    nx, ny = last[1]          # второе нажатие двойного клика — в ту же точку, без нового подхода
+                else:
+                    with _human_ctx():
+                        nx, ny, _b = _hm._retarget(x, y)
+                        _hm.human_move(nx, ny, why="сырой клик → курсор")
+                        _hm._dwell(nx, ny, 0.3, 1.4)
+                _shift[k] = (nx, ny)
+                _shift["last"] = (k, (nx, ny), time.time())
                 params = dict(params, x=nx, y=ny)
                 jlog("raw-click→human", host, f"{x:.0f},{y:.0f} → {nx:.0f},{ny:.0f}")
     elif (method == "Input.dispatchMouseEvent" and params.get("type") == "mouseMoved"
@@ -227,11 +233,13 @@ def _cdp(method, session_id=None, **params):
             with _human_ctx():
                 _hm.human_move(x, y, why="сырой перенос мыши → кривая")
             return {}
-    elif method == "Input.dispatchMouseEvent" and params.get("type") == "mouseReleased" and _shift:
+    elif method == "Input.dispatchMouseEvent" and params.get("type") == "mouseReleased" and len(_shift) > ("last" in _shift):
         k = (round(float(params.get("x", 0)), 1), round(float(params.get("y", 0)), 1))
         if k in _shift:
             nx, ny = _shift.pop(k)
             params = dict(params, x=nx, y=ny)
+            if _shift.get("last"):
+                _shift["last"] = (_shift["last"][0], _shift["last"][1], time.time())
     elif method == "Input.insertText" and len(params.get("text") or "") > 1:
         host = _host()
         if guarded(host):
