@@ -403,7 +403,7 @@ function neighbor(ch) {
 }
 // опечатки — только в обычном тексте; адреса, ссылки, логины, коды, пароли — без ошибок
 async function typoOk(page, text) {
-  if (text.length < 8 || !/\s/.test(text.trim()) || /[@/\\:=<>{}]|https?|www\./.test(text)) return false;
+  if (text.length < 8 || !/\s/.test(text.trim()) || /https?:\/\/|www\.|\S@\S|[\\=<>{}]|^\S*[/:]\S*$/.test(text)) return false;
   try {
     return !(await ORIG.pageEvaluate.call(page, () => { const e = document.activeElement; return !!e && (e.type === "password" || e.type === "email" || e.type === "url" ||
       /pass|mail|url|code|otp|login|user/i.test((e.name || "") + (e.id || "") + (e.autocomplete || ""))); }));

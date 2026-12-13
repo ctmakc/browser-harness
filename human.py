@@ -734,7 +734,7 @@ def _neighbor(ch):
 
 def _typo_ok(text):
     """Опечатки только в обычном тексте: адреса, ссылки, логины, коды и пароли печатаем без ошибок."""
-    if len(text) < 8 or not re.search(r"\s", text.strip()) or re.search(r"[@/\\:=<>{}]|https?|www\.", text):
+    if len(text) < 8 or not re.search(r"\s", text.strip()) or re.search(r"https?://|www\.|\S@\S|[\\=<>{}]|^\S*[/:]\S*$", text):
         return False
     try:
         return not _h.js("(()=>{const e=document.activeElement;return !!e&&(e.type==='password'||e.type==='email'||e.type==='url'"
