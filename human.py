@@ -41,7 +41,7 @@ def _t():
     return time.strftime("%H:%M:%S") + f".{int(time.time() * 10) % 10}"
 
 
-_HLOG_FILE = Path(os.environ.get("BH_HOME", "/home/llm")) / ".local/state/browser-harness/human.log"
+_HLOG_FILE = Path(os.environ.get("BH_HOME", str(Path.home()))) / ".local/state/browser-harness/human.log"   # как у human_guard
 
 
 def hlog(*a):

@@ -6,7 +6,7 @@
 # промах с поправкой, крюк в сторону, опечатки с Backspace, чтение ленты, перечитывание перед «Опубликовать».
 import json, os, time
 from pathlib import Path
-_LOGF = Path(os.environ.get("BH_HOME", "/home/llm")) / ".local/state/browser-harness/human.log"
+_LOGF = Path(os.environ.get("BH_HOME", str(Path.home()))) / ".local/state/browser-harness/human.log"
 _log0 = _LOGF.stat().st_size if _LOGF.exists() else 0
 URL = os.environ.get("TEST_URL", "http://127.0.0.1:18765/human_page.html")
 t0 = time.time()
