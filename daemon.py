@@ -52,6 +52,25 @@ TAB_LIMIT = int(os.environ.get("BU_TAB_LIMIT", "10"))
 ADS_IDLE = int(os.environ.get("BU_ADS_IDLE", "120"))
 ADS_RX = re.compile(r"^https?://(adsmanager\.facebook\.com/|(business|www)\.facebook\.com/adsmanager)", re.I)
 SWEEP_EVERY = float(os.environ.get("BU_SWEEP_EVERY", "15"))
+# Уборка своих вкладок по простою (21.12.2026, владелец: «опять вижу кучу брошенных открытыми вкладок… неплохо было бы
+# прибирать за собой»). В его Chrome висели вкладки агентов: 3× linkedin.com/404, 3× чужие recent-activity, пост,
+# 2× accounts.google.com accountchooser, about:blank. Причина: _is_handoff считал вкладку на любом сайте из
+# sitegate.OWNER_LOGIN_SITES (Google, LinkedIn, Facebook…) «его» и при простое агента оставлял навсегда, а вкладки
+# из new_tab()/Target.createTarget, на которых агент уже не стоит, не закрывал никто (кроме Ads Manager).
+# Теперь любая вкладка из self.created (её создал демон), к которой не обращались BU_TAB_IDLE с (600), закрывается.
+# Не закрываются: «👉» (передача владельцу); банк и деньги (MONEY_RX) — владелец мог войти во вкладке агента
+# (02.12, RBC); вкладка на сайте с его входом, на которую он смотрит прямо сейчас (document.visibilityState
+# == "visible"), — до следующего круга. Вкладки владельца (не из self.created) демон не закрывает никогда.
+HANDOFF = lambda title: (title or "").lstrip("\U0001F7E2 ").startswith("\U0001F449")   # «🟢 » ставит сам демон
+# Список своих вкладок хранится в STATE/created-<имя>.json: после перезапуска демона брошенное прошлым тоже убирается.
+TAB_IDLE = int(os.environ.get("BU_TAB_IDLE", "600"))
+# Пустая about:blank, созданная через демон, живёт без обращений не дольше BU_BLANK_IDLE с (120; 21.12, владелец 13:34:
+# «кто-то параллельно с работой открывает пустую вкладку About Blank… бросает, потом она просто болтается»).
+# Процесс-хозяин (helpers шлёт pid: сессия Claude, скрипт крона) умер — его вкладки закрываются на ближайшем круге.
+BLANK_IDLE = int(os.environ.get("BU_BLANK_IDLE", "120"))
+MONEY_RX = re.compile(r"(^|\.)(royalbank\.com|rbcroyalbank\.com|rbc\.com|wealthsimple\.com|stripe\.com|paypal\.com|"
+                      r"zen\.com|wise\.com|airwallex\.com|interac\.ca|cra-arc\.gc\.ca|canada\.ca)$", re.I)
+STATE = Path(os.environ.get("BU_STATE_DIR") or Path.home() / ".local/state/browser-harness")
 # Закрывать вкладки демон может только свои (06.12.2026). Агент сделал switch_tab на вкладку владельца
 # web.telegram.org/k/, Page.captureScreenshot завис на 60 с, и ветка таймаута закрыла её — вместе с входом в Telegram.
 # Правило одно на все пути (таймаут, простой агента, выход демона, Ads Manager, страж вкладок): закрывается только
@@ -170,6 +189,19 @@ def is_real_page(t):
     return t["type"] == "page" and not t.get("url", "").startswith(INTERNAL)
 
 
+def _owner_dead(owner):
+    """owner = "pid:starttime" (helpers._owner). Процесса нет или pid занят другим (другое время старта) — True."""
+    if not owner: return False
+    try:
+        pid, start = owner.split(":", 1)
+        st = Path(f"/proc/{int(pid)}/stat").read_text()
+        return st.rsplit(")", 1)[1].split()[19] != start
+    except FileNotFoundError:
+        return True
+    except Exception:
+        return False
+
+
 class Daemon:
     def __init__(self):
         self.cdp = None
@@ -181,6 +213,7 @@ class Daemon:
         self.sess = {}    # sessionId -> [targetId, url] — для запрета менеджера паролей
         self.touch = {}   # targetId -> время последнего обращения агента к вкладке (ADS_IDLE)
         self.created = {} # targetId -> agent ("-" без агента): вкладки, созданные через демон (ADS_IDLE)
+        self.owner = {}   # agent или targetId (вкладка крона без агента) -> "pid:starttime" процесса-хозяина
 
     async def attach_first_page(self):
         """Attach to a real page (or any page). Sets self.session. Returns attached target or None."""
@@ -213,6 +246,7 @@ class Daemon:
     async def start(self):
         self.stop = asyncio.Event()
         url = get_ws_url()
+        self.ws_url = url
         log(f"connecting to {url}")
         self.cdp = CDPClient(url)
         # Одно «Разрешить» владельца = соединение навсегда (08.10.2026).
@@ -296,6 +330,8 @@ class Daemon:
                 # Вкладку агента закрыли (владелец или сам агент через Target.closeTarget): забыть её,
                 # следующий вызов агента получит свежую. Иначе «No target with given id found» навсегда.
                 gone_t, gone_s = params.get("targetId"), params.get("sessionId")
+                if method == "Target.detachedFromTarget" and gone_s in getattr(self, "_probe_sids", ()):
+                    self._probe_sids.discard(gone_s); gone_t = gone_s = None   # проверка видимости (_visible), вкладка жива
                 if method == "Target.targetDestroyed" and gone_t:
                     self.touch.pop(gone_t, None); self.created.pop(gone_t, None)
                 for ag, a in list(self.agents.items()):
@@ -456,7 +492,7 @@ class Daemon:
         try:
             r = await asyncio.wait_for(self.cdp.send_raw("Target.getTargetInfo", {"targetId": tid}), timeout=5)
             info = r.get("targetInfo") or {}
-            if info.get("title", "").lstrip().startswith("\U0001F449"):
+            if HANDOFF(info.get("title")):
                 return True
             # 02.12: владелец вошёл в RBC во вкладке агента (фоновая вкладка в его окне), агент ушёл —
             # демон закрыл её по простою вместе с кабинетом банка. Вкладку на сайте с личным входом
@@ -494,14 +530,128 @@ class Daemon:
             self.touch.pop(tid, None); self.created.pop(tid, None)
         return closed
 
+    def _created_file(self):
+        return STATE / f"created-{NAME}.json"
+
+    def _load_created(self):
+        """Свои вкладки прошлого демона этого Chrome (тот же адрес браузера) — в self.created, простой с момента загрузки."""
+        try:
+            d = json.loads(self._created_file().read_text())
+            if d.get("browser") != self._browser_id(): return
+            now = time.time()
+            for tid, ag in (d.get("tabs") or {}).items():
+                if tid not in self.created:
+                    self.created[tid] = ag; self.touch.setdefault(tid, now)
+            if d.get("tabs"): log(f"{time.strftime('%F %T')} idle_sweep: {len(d['tabs'])} tabs of previous daemon remembered")
+        except FileNotFoundError: pass
+        except Exception as e: log(f"idle_sweep: load created: {e}")
+
+    def _save_created(self):
+        snap = dict(self.created)
+        if snap == getattr(self, "_saved", None): return
+        try:
+            STATE.mkdir(parents=True, exist_ok=True)
+            tmp = self._created_file().with_suffix(".tmp")
+            tmp.write_text(json.dumps({"browser": self._browser_id(), "tabs": snap}))
+            tmp.replace(self._created_file()); self._saved = snap
+        except Exception as e: log(f"idle_sweep: save created: {e}")
+
+    def _browser_id(self):
+        """Адрес браузера без хоста: у каждого запуска Chrome свой /devtools/browser/<uuid>."""
+        return (getattr(self, "ws_url", "") or "").rsplit("/", 1)[-1]
+
+    async def _visible(self, tid):
+        """Владелец смотрит на вкладку прямо сейчас (активная вкладка его окна). Проверить не вышло — считаем «да»."""
+        try:
+            sid = (await asyncio.wait_for(self.cdp.send_raw("Target.attachToTarget", {"targetId": tid, "flatten": True}), timeout=5))["sessionId"]
+            self.__dict__.setdefault("_probe_sids", set()).add(sid)   # её отключение — не «вкладку закрыли» (tap)
+        except Exception:
+            return True
+        try:
+            r = await asyncio.wait_for(self.cdp.send_raw("Runtime.evaluate", {"expression": "document.visibilityState", "returnByValue": True}, session_id=sid), timeout=5)
+            return ((r or {}).get("result") or {}).get("value") != "hidden"
+        except Exception:
+            return True
+        finally:
+            try: await asyncio.wait_for(self.cdp.send_raw("Target.detachFromTarget", {"sessionId": sid}), timeout=5)
+            except Exception: pass
+            self.sess.pop(sid, None)
+
+    def _forget_tab(self, tid):
+        """Вкладку закрыли — агенты, стоявшие на ней, забываются (следующий вызов получит свою новую)."""
+        for ag, a in list(self.agents.items()):
+            if tid == a.get("tid"):
+                self.agents.pop(ag, None)
+            elif tid == a.get("own"):
+                a["own"] = None   # агент работает в другой вкладке (switch_tab), закрыта его пустая своя
+
+    async def _idle_sweep(self):
+        """Закрыть свои вкладки (self.created), к которым не обращались дольше TAB_IDLE. См. TAB_IDLE."""
+        if TAB_IDLE <= 0 or not self.cdp: return 0
+        if not getattr(self, "_created_loaded", False):
+            self._created_loaded = True; self._load_created()
+        if not self.created: self._save_created(); return 0
+        try:
+            targets = (await asyncio.wait_for(self.cdp.send_raw("Target.getTargets"), timeout=10))["targetInfos"]
+        except Exception as e:
+            log(f"idle_sweep: {e}"); return 0
+        live = {t.get("targetId"): t for t in targets}
+        for tid in [t for t in self.created if t not in live]:
+            self.created.pop(tid, None); self.touch.pop(tid, None)
+        now, closed = time.time(), 0
+        for tid, ag in list(self.created.items()):
+            t = live.get(tid) or {}
+            if t.get("type") != "page": continue
+            idle = now - self.touch.setdefault(tid, now)
+            url, title = t.get("url", ""), t.get("title", "")
+            dead = _owner_dead(self.owner.get(ag) if ag != "-" else self.owner.get(tid))
+            blank = url in ("about:blank", "") and idle >= BLANK_IDLE
+            if not dead and not blank and idle < TAB_IDLE: continue
+            u = urllib.parse.urlsplit(url)
+            where = f"{u.netloc}{u.path}"[:120] or url[:40]
+            if HANDOFF(title): continue                    # передача владельцу
+            if MONEY_RX.search(u.hostname or ""):
+                if tid not in getattr(self, "_kept_logged", set()):
+                    self.__dict__.setdefault("_kept_logged", set()).add(tid)
+                    log(f"{time.strftime('%F %T')} idle_sweep: agent {str(ag)[:12]}: {where} — банк/деньги, оставлена владельцу")
+                continue
+            if _owner_site(url) and not blank and await self._visible(tid):
+                self.touch[tid] = now   # владелец смотрит на неё сейчас — следующая проверка через TAB_IDLE
+                log(f"{time.strftime('%F %T')} idle_sweep: agent {str(ag)[:12]}: {where} — владелец на ней, не трогаю")
+                continue
+            self._forget_tab(tid)
+            why = "owner process gone" if dead else (f"blank idle {idle:.0f}s > {BLANK_IDLE}s" if blank else f"idle {idle:.0f}s > {TAB_IDLE}s")
+            closed += await self._close_tab(tid, f"{time.strftime('%F %T')} idle_sweep: agent {str(ag)[:12]}: {where} {why}")
+        used = set(self.agents) | set(self.created) | set(self.created.values())
+        for k in [k for k, v in self.owner.items() if k not in used and _owner_dead(v)]:
+            self.owner.pop(k, None)
+        self._save_created()
+        return closed
+
+    async def _release(self, agent):
+        """finish_task() агента: закрыть его вкладки — свою и все, что он создал через демон (new_tab, всплывашки).
+        Оставляются «👉» и банк/деньги (MONEY_RX); чужие (владельца) только отцепляются."""
+        a = self.agents.pop(agent, None) or {}
+        tids = [x for x in (a.get("tid"), a.get("own")) if x] + [t for t, ag in self.created.items() if ag == agent]
+        closed = 0
+        for tid in dict.fromkeys(tids):
+            if await self._is_created(tid):
+                info = await self._target_info(tid)
+                if HANDOFF(info.get("title")) or MONEY_RX.search(urllib.parse.urlsplit(info.get("url", "")).hostname or ""):
+                    log(f"agent {agent[:12]}: finish_task: handoff/money tab {tid} kept for owner"); continue
+            closed += await self._close_tab(tid, f"{time.strftime('%F %T')} agent {agent[:12]}: finish_task",
+                                            sid=a.get("sid") if tid == a.get("tid") else None)
+        return closed
+
     async def sweeper(self):
-        """Раз в SWEEP_EVERY с: простой агентов (AGENT_IDLE) и вкладки Ads Manager (ADS_IDLE) — даже когда
-        запросов нет (раньше уборка шла только на входящем вызове, и брошенная вкладка висела до следующего)."""
+        """Раз в SWEEP_EVERY с: простой агентов (AGENT_IDLE), вкладки Ads Manager (ADS_IDLE) и свои вкладки без
+        обращений (TAB_IDLE) — даже когда запросов нет (раньше уборка шла только на входящем вызове)."""
         while True:
             await asyncio.sleep(SWEEP_EVERY)
             try:
                 await self._gc_agents()
                 await self._ads_sweep()
+                await self._idle_sweep()
             except Exception as e:
                 log(f"sweeper: {e}")
 
@@ -521,7 +671,11 @@ class Daemon:
             return {"events": out}
         if meta == "pending_dialog": return {"dialog": self.dialog}
         if meta == "shutdown":    self.stop.set(); return {"ok": True}
+        if meta == "release":
+            n = await self._release(agent) if agent else 0
+            return {"ok": True, "closed": n}
         await self._gc_agents()
+        if agent and req.get("owner"): self.owner[agent] = req["owner"]
         a = self.agents.get(agent) if agent else None
         if a: a["last"] = time.time()
         if meta in ("session", "target") and agent and not a: a = await self._agent_tab(agent)
@@ -570,6 +724,7 @@ class Daemon:
                 self.sess.setdefault(res["sessionId"], [params.get("targetId"), ""])
             if method == "Target.createTarget" and isinstance(res, dict) and res.get("targetId"):
                 self.created[res["targetId"]] = agent or "-"; self.touch[res["targetId"]] = time.time()
+                if not agent and req.get("owner"): self.owner[res["targetId"]] = req["owner"]
             return {"result": res}
         except asyncio.TimeoutError:
             log(f"timeout {CALL_TIMEOUT:.0f}s: {method} session={sid}")

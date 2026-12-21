@@ -23,6 +23,38 @@ SOCK = f"/tmp/bu-{NAME}.sock"
 # Кто шлёт скрипт: у каждого агента своя вкладка в демоне (daemon.py, _agent_tab).
 # Без id (кроны, ручной запуск) — старая общая вкладка.
 AGENT = next((os.environ[k] for k in ("BU_AGENT", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "TMUX_PANE") if os.environ.get(k)), None)
+
+
+_SKIP_COMM = {"timeout", "flock", "env", "nice", "setsid", "stdbuf", "ionice", "systemd-run"}
+_SHELLS = {"bash", "sh", "dash", "zsh"}
+
+
+def _owner():
+    """Процесс-хозяин скрипта: "pid:starttime" первого предка, который не обёртка (browser-harness, bash -c, timeout…).
+    Сессия Claude — процесс claude, крон — его скрипт (li_comments.py, daily.sh). Демон закрывает вкладки хозяина,
+    когда тот умер (21.12: брошенные about:blank и LinkedIn в Chrome владельца)."""
+    try:
+        pid = os.getppid()
+        for _ in range(12):
+            if pid <= 1: return None
+            stat = Path(f"/proc/{pid}/stat").read_text()
+            comm, rest = stat[stat.index("(") + 1:stat.rindex(")")], stat.rsplit(")", 1)[1].split()
+            argv = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+            wrapper = any(Path(a.decode(errors="replace")).name in ("browser-harness", "tanya-harness", "owner-wrapper.sh") for a in argv[:2])
+            if comm == "systemd": return None
+            if not (comm in _SKIP_COMM or wrapper or (comm in _SHELLS and (len(argv) < 2 or argv[1].startswith(b"-")))):
+                return f"{pid}:{rest[19]}"
+            pid = int(rest[1])
+    except Exception:
+        return None
+
+
+OWNER = _owner()
+if not AGENT and OWNER and not os.isatty(0):
+    # 21.12: кроны без id агента открывали new_tab на каждый open_url и бросали вкладки (LinkedIn, accountchooser,
+    # about:blank) — теперь у процесса крона своя одна вкладка, демон закроет её после его смерти.
+    try: AGENT = "proc-" + Path(f"/proc/{OWNER.split(':')[0]}/comm").read_text().strip() + "-" + OWNER.split(":")[0]
+    except Exception: pass
 ACTIVATE = os.environ.get("BU_ACTIVATE", "1") != "0"
 INTERNAL = ("chrome://", "chrome-untrusted://", "devtools://", "chrome-extension://", "about:")
 
@@ -128,6 +160,7 @@ def _send(req):
     _site_gate(req)
     _lease()
     if AGENT: req = {**req, "agent": AGENT}
+    if OWNER: req = {**req, "owner": OWNER}
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.settimeout(float(os.environ.get("BU_CALL_TIMEOUT", "60")) + 30)  # демон сам режет вызов на BU_CALL_TIMEOUT
     s.connect(SOCK)
@@ -365,9 +398,11 @@ def human_pause(lo=0.8, hi=2.5):
     import random; time.sleep(random.uniform(lo, hi))
 
 def finish_task():
-    """Конец ЗАДАЧИ (не скрипта): увести свою вкладку на about:blank (страница выгружается) и снять
-    аренду Chrome владельца (lease.py) — следующая задача в очереди заходит сразу.
-    Саму вкладку не закрываем: демон помнит её id, а простоявшую 30 мин закроет сам."""
+    """Конец ЗАДАЧИ (не скрипта): закрыть свои вкладки и снять аренду Chrome владельца (lease.py) — следующая
+    задача в очереди заходит сразу. 21.12: раньше своя вкладка оставалась пустой about:blank до 30 мин, а вкладки
+    на сайтах с входом владельца (LinkedIn, Google) — навсегда; владелец: «прибирать за собой». Демон закрывает
+    вкладку агента и всё, что агент открыл через него (new_tab, всплывашки); «👉» и банк остаются владельцу,
+    чужие вкладки (switch_tab на вкладку владельца) только отцепляются."""
     handoff = False
     try:
         if not AGENT: return
@@ -378,6 +413,12 @@ def finish_task():
         except Exception:
             pass
         goto("about:blank")
+        try:
+            _send({"meta": "release"})
+        except Exception:
+            # демон без «release» (до перезапуска): закрыть хотя бы текущую свою вкладку — чужую он закрыть не даст
+            try: close_tab(current_tab()["targetId"])
+            except Exception: pass
     finally:
         try:
             mine = [c for c, v in _ctx_load().items() if AGENT and v.get("agent") == AGENT]
